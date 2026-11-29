@@ -57,9 +57,11 @@
 (setq default-buffer-file-coding-system 'utf-8)
 
 
-;; Spécifique Windows
-(when (eq system-type 'windows-nt)
-  (set-selection-coding-system 'utf-16-le))
+;; Presse-papiers : sous Windows, il est en UTF-16 (CF_UNICODETEXT) ;
+;; le forcer en UTF-8 corrompt tout caractère non ASCII copié ou collé
+;; (accents, emoji).  Ailleurs, UTF-8.  Réglé ici une seule fois.
+(set-selection-coding-system
+ (if (eq system-type 'windows-nt) 'utf-16le-dos 'utf-8))
 
 (setq debug-on-quit nil)
 
@@ -105,11 +107,13 @@ avec redisplay limite. Sinon, laisser le comportement normal."
       (message "✅ Compilation native avec GCC : %s" gcc))
      (t
       (message "⚠ GCC introuvable — compilation native désactivée")
-      (setq comp-enable-subr-trampolines nil)))))
+      (setq native-comp-enable-subr-trampolines nil)))))
 
 ;; Désactive les warnings de compilation native dans le minibuffer
 (setq native-comp-async-report-warnings-errors nil)
-(setq native-comp-deferred-compilation nil)
+;; Pas de compilation native à la volée (modules chargés en source).
+;; `native-comp-deferred-compilation' est l'ancien nom, obsolète depuis Emacs 29.
+(setq native-comp-jit-compilation nil)
 
 
 (defvar metal-encoding-candidates
@@ -184,7 +188,6 @@ Ignore les buffers spéciaux comme Treemacs, Dashboard, etc."
 ;; Intégration propre avec le presse-papiers système
 (setq select-enable-clipboard t)
 (setq save-interprogram-paste-before-kill t)
-(set-selection-coding-system 'utf-8)
 
 ;; Définir des raccourcis globaux plus intuitifs,
 ;; uniquement en dehors des modes majeurs connus
@@ -230,7 +233,8 @@ Ignore les buffers spéciaux comme Treemacs, Dashboard, etc."
   (let ((autoreconf-path (executable-find "autoreconf")))
     (when autoreconf-path
       (setenv "PATH" (concat (file-name-directory autoreconf-path) ":" (getenv "PATH")))
-      (setq exec-path (append `(,autoreconf-path) exec-path)))))
+      ;; exec-path contient des DOSSIERS, pas le chemin de l'exécutable
+      (add-to-list 'exec-path (file-name-directory autoreconf-path)))))
 
 ;; Ajuster la taille initiale de Emacs
 (defun tailleInitiale ()
@@ -294,7 +298,7 @@ Ignore les buffers spéciaux comme Treemacs, Dashboard, etc."
 (setq warning-minimum-level :error)
 
 (setq gc-cons-threshold 50000000)  ;; 50 MB - compromis performance/stabilité
-(setq max-specpdl-size 5000)
+;; `max-specpdl-size' est sans effet depuis Emacs 29 : retiré.
 (setq
  inhibit-startup-screen t
  sentence-end-double-space nil
@@ -361,10 +365,14 @@ Ignore les buffers spéciaux comme Treemacs, Dashboard, etc."
          t)))
 
 ;; Ne pas sauvegarder les fichiers systeme/cache inutiles
+;; On garde le prédicat par défaut (qui exclut les fichiers temporaires)
+;; et on y ajoute nos exclusions.
 (setq backup-enable-predicate
       (lambda (filename)
-        (not
-         (or
+        (and
+         (normal-backup-enable-predicate filename)
+         (not
+          (or
           (string-match-p "/\\.cache/" filename)
           (string-match-p "treemacs-persist" filename)
           (string-match-p "recentf" filename)
@@ -374,7 +382,7 @@ Ignore les buffers spéciaux comme Treemacs, Dashboard, etc."
           (string-match-p "/straight/" filename)
           (string-match-p "/eln-cache/" filename)
           (string-match-p "/url/" filename)
-          (string-match-p "/var/" filename)))))
+          (string-match-p "/var/" filename))))))
 
 
 ;; Creer automatiquement les dossiers si necessaire
@@ -387,7 +395,6 @@ Ignore les buffers spéciaux comme Treemacs, Dashboard, etc."
  t)
 
 (setq-default buffer-file-coding-system 'utf-8)
-(set-selection-coding-system 'utf-8)
 
 ;; Configuration de base - DÉBUT
 ;;
@@ -569,8 +576,9 @@ Ne sauvegarde la position/taille que si les valeurs sont numeriques
     (when (boundp 'metal-toolbar-emoji-size-offset)
       (insert (format "(setq metal-toolbar-emoji-size-offset %d)\n"
                       metal-toolbar-emoji-size-offset)))
-    ;; Largeur Treemacs
-    (insert (format "(setq metal-treemacs-width %d)\n" metal-treemacs-width))
+    ;; Largeur Treemacs (variable définie par metal-explorateur, chargé plus tard)
+    (when (boundp 'metal-treemacs-width)
+      (insert (format "(setq metal-treemacs-width %d)\n" metal-treemacs-width)))
     ;; Taille des icônes Treemacs (pixels)
     (when (boundp 'metal-treemacs-icon-size)
       (insert (format "(setq metal-treemacs-icon-size %d)\n" metal-treemacs-icon-size)))
@@ -784,8 +792,18 @@ L'argument FRAME est ignore (garde pour compatibilite)."
 ;; Sauver a la sortie (offset + frame)
 (add-hook 'kill-emacs-hook #'metal-prefs-save-all-safe)
 
-;; Optionnel: sauvegarder aussi quand Emacs perd le focus
-(add-hook 'focus-out-hook #'metal-prefs-save-all)
+;; Sauvegarder aussi quand Emacs perd le focus.
+;; `focus-out-hook' est obsolète depuis Emacs 27 : on passe par
+;; `after-focus-change-function', et par la version protégée, pour
+;; qu'une erreur d'écriture ne remonte jamais à l'utilisateur.
+(defun metal-prefs--sauver-si-focus-perdu ()
+  "Sauvegarder les préférences quand aucun frame n'a le focus."
+  (unless (frame-focus-state)
+    (let ((inhibit-message t))
+      (metal-prefs-save-all-safe))))
+
+(add-function :after after-focus-change-function
+              #'metal-prefs--sauver-si-focus-perdu)
 
 ;; fin polices
 
@@ -1154,8 +1172,9 @@ doivent commencer par un vrai \\t, sinon make échoue (« missing separator »).
 
 ;; ChatGPT - Fin
 
-(define-key comint-mode-map [up] 'comint-previous-input)
-(define-key comint-mode-map [down] 'comint-next-input)
+(with-eval-after-load 'comint
+  (define-key comint-mode-map [up] 'comint-previous-input)
+  (define-key comint-mode-map [down] 'comint-next-input))
 
 
 ;; ===============================
@@ -1514,7 +1533,7 @@ Raccourci Treemacs : M (Shift+M)"
           (kill-emacs))))))
 
 (with-eval-after-load 'treemacs
-  (define-key treemacs-mode-map (kbd "M") #'metal-mettre-a-jour-emacs-d))
+  (define-key treemacs-mode-map (kbd "M") #'metal-mise-a-jour-emacs-d))
 
 
 
@@ -1602,7 +1621,7 @@ Raccourci Treemacs : M (Shift+M)"
 
 
 (defun metal-python-shell-bascule-position ()
-  "Bascule la position du shell Python (bas â†” droite), la rend permanente et (ré)affiche le shell."
+  "Bascule la position du shell Python (bas ↔ droite), la rend permanente et (ré)affiche le shell."
   (interactive)
   (let* ((nouveau (if (eq metal-python-shell-position-defaut 'bottom) 'right 'bottom))
          (buf (python-shell-get-buffer)))
@@ -2073,9 +2092,20 @@ Un entier positif ajoute de l'espace vertical entre les lignes."
   (define-key global-map (kbd "C-c é k") #'metal-secretaire-interrompre)
   (define-key global-map (kbd "C-c é b") #'metal-secretaire-toggle-active))
 
+;; Toujours poser les questions dans le minibuffer, jamais en boîte de dialogue
+(setq use-dialog-box nil)
+
+;; Recharger tout seul un buffer non modifié quand son fichier change sur le disque
+(global-auto-revert-mode 1)
+
 (setq flymake-start-on-save-buffer nil)
 
-(server-start)
+;; Un seul serveur : si une autre instance d'Emacs tourne déjà, ne pas
+;; tenter d'en démarrer un second (deux instances qui éditent le même
+;; fichier, c'est aussi une source de questions « changed on disk »).
+(require 'server)
+(unless (server-running-p)
+  (server-start))
 
 ;; Message de démarrage avec info MetalEmacs
 (message "init.el chargé - MetalEmacs v1.1 actif (C-c m a = Assistant, C-c m d = Diagnostic)")
