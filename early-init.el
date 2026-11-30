@@ -31,6 +31,14 @@
 ;; Ne pas auto-initialiser package.el (straight.el gérera les packages)
 (setq package-enable-at-startup nil)
 
+;; Pas de trampolines natifs (advices sur les primitives C).
+;; La compilation native à la volée est déjà désactivée dans init.el, et
+;; sous macOS récent, libgccjit (gcc de Homebrew) produit des .eln dont
+;; le LC_RPATH est dupliqué : dyld refuse alors de les charger
+;; (« Native elisp load failed … duplicate LC_RPATH »).  Réglé ici,
+;; avant le chargement de tout paquet qui pose un advice (ex. vlf).
+(setq native-comp-enable-subr-trampolines nil)
+
 ;; Éviter le bruit visuel avant le premier frame
 (setq inhibit-startup-screen t)
 (setq inhibit-startup-message t)
