@@ -94,20 +94,8 @@ avec redisplay limite. Sinon, laisser le comportement normal."
 
 (setq write-region-inhibit-fsync t)
 
-;; ✅ Compilation native : détecter dynamiquement un GCC disponible
-;; (Homebrew sur macOS, MinGW/MSYS2 sur Windows, gcc système sur Linux)
-(when (and (fboundp 'native-comp-available-p) (native-comp-available-p))
-  (let ((gcc (or (executable-find "gcc-15")
-                 (executable-find "gcc-14")
-                 (executable-find "gcc-13")
-                 (executable-find "gcc"))))
-    (cond
-     (gcc
-      (setenv "CC" gcc)
-      (message "✅ Compilation native avec GCC : %s" gcc))
-     (t
-      (message "⚠ GCC introuvable — compilation native désactivée")
-      (setq native-comp-enable-subr-trampolines nil)))))
+;; Compilation native : les trampolines sont désactivés dans early-init.el
+;; (`native-comp-enable-subr-trampolines').
 
 ;; Désactive les warnings de compilation native dans le minibuffer
 (setq native-comp-async-report-warnings-errors nil)
