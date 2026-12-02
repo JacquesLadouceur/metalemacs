@@ -34,6 +34,7 @@
 
 (require 'subr-x)
 (require 'cl-lib)
+(require 'seq)
 
 (defgroup metal-pdf-ics nil
   "Conversion d'un calendrier PDF en fichier ICS."
@@ -281,16 +282,17 @@ AVERTIR est appelée avec un message en cas de problème."
                                                      (and items (metal-pdf-ics--description items))))
                                      "\n")))
                              (unless (string-empty-p d) d))))
-          (cl-flet ((jour (date titre)
+          (cl-flet ((jour (date titre borne)
                       (list :debut date
                             :fin (time-add date (* 24 3600)) ; DTEND exclusif
                             :titre titre
-                            :description desc)))
+                            :description desc
+                            :borne borne :sujet court)))
             (if (and metal-pdf-ics-plages-debut-fin
                      (time-less-p debut fin))
                 ;; Une période devient deux événements d'un jour.
-                (list (jour debut (format metal-pdf-ics-format-debut court))
-                      (jour fin (format metal-pdf-ics-format-fin court)))
+                (list (jour debut (format metal-pdf-ics-format-debut court) 'debut)
+                      (jour fin (format metal-pdf-ics-format-fin court) 'fin))
               (list (list :debut debut
                           :fin (time-add fin (* 24 3600))
                           :titre court
@@ -311,6 +313,40 @@ reportées dans PRÉCISIONS (nil s'il n'y a rien à retirer)."
                                             (or (match-string 2 titre) "")))
             titre (substring titre 0 (match-beginning 0))))
     (cons titre precisions)))
+
+(defun metal-pdf-ics--mots (s)
+  "Mots significatifs de S (plus de 3 lettres), en minuscules."
+  (seq-filter (lambda (m) (> (length m) 3))
+              (split-string (downcase s) "[^[:alnum:]]+" t)))
+
+(defun metal-pdf-ics--borne-explicite-p (ev evenements)
+  "Non nil si EV, début ou fin généré d'une période, double un événement
+écrit dans le calendrier : même jour, titre commençant par « Début » ou
+« Fin » (selon la borne) et reprenant l'essentiel des mots de la période.
+Ex. : « Session d'automne 2026:Fin » et « Fin de la session d'automne 2026 »."
+  (let ((borne (plist-get ev :borne))
+        (sujet (metal-pdf-ics--mots (or (plist-get ev :sujet) ""))))
+    (and borne sujet
+         (cl-some
+          (lambda (autre)
+            (and (not (plist-get autre :borne))
+                 (equal (metal-pdf-ics--ymd (plist-get autre :debut))
+                        (metal-pdf-ics--ymd (plist-get ev :debut)))
+                 (let ((case-fold-search t)
+                       (titre (plist-get autre :titre)))
+                   (and (string-match-p (if (eq borne 'debut)
+                                            "\\`\\s-*d[ée]but\\b"
+                                          "\\`\\s-*fin\\b")
+                                        titre)
+                        (let ((mots (metal-pdf-ics--mots titre)))
+                          (>= (cl-count-if (lambda (m) (member m mots)) sujet)
+                              (* 0.6 (length sujet))))))))
+          evenements))))
+
+(defun metal-pdf-ics--sans-doublons (evenements)
+  "Retire d'EVENEMENTS les débuts et fins générés déjà écrits explicitement."
+  (seq-remove (lambda (ev) (metal-pdf-ics--borne-explicite-p ev evenements))
+              evenements))
 
 (defun metal-pdf-ics-analyser (texte &optional avertir)
   "Retourne (NOM . ÉVÉNEMENTS) extraits de TEXTE (sortie pdftotext -layout).
@@ -345,7 +381,7 @@ AVERTIR, si non nil, reçoit chaque message d'avertissement."
             (setq nom (string-trim (concat nom " " (string-trim ligne)))))
            (t (push (metal-pdf-ics--analyser-ligne ligne) bloc)))))
       (vider))
-    (cons nom (nreverse evenements))))
+    (cons nom (metal-pdf-ics--sans-doublons (nreverse evenements)))))
 
 ;; ------------------------------------------------------------------
 ;; Écriture ICS (RFC 5545)
