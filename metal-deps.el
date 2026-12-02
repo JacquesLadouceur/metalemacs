@@ -1799,10 +1799,37 @@ serveur."
       (metal-deps--msys2-present-p)
     (metal-deps--epdfinfo-present-p)))
 
+(defun metal-deps--pdftotext-msys2 ()
+  "Chemin de pdftotext.exe fourni par MSYS2 (à côté d'epdfinfo.exe), ou nil.
+Le serveur epdfinfo tire poppler, dont les utilitaires s'installent dans
+ucrt64/bin — dossier absent du PATH, d'où ce test explicite."
+  (when (and (eq system-type 'windows-nt)
+             (fboundp 'metal-pdf-serveur-programme))
+    (let ((epdfinfo (metal-pdf-serveur-programme)))
+      (when epdfinfo
+        (let ((exe (expand-file-name "pdftotext.exe"
+                                     (file-name-directory epdfinfo))))
+          (and (file-executable-p exe) exe))))))
+
 (defun metal-deps--poppler-present-p ()
-  "Retourne t si Poppler est installé."
-  (or (executable-find "pdfinfo")
-      (executable-find "pdftoppm")))
+  "Retourne t si Poppler est installé.
+Sous Windows, ce qui compte est `pdftotext' (import de calendriers PDF,
+metal-pdf-ics) : fourni par Scoop dans le PATH, ou par MSYS2 avec le
+serveur epdfinfo."
+  (if (eq system-type 'windows-nt)
+      (and (or (executable-find "pdftotext")
+               (metal-deps--pdftotext-msys2))
+           t)
+    (or (executable-find "pdfinfo")
+        (executable-find "pdftoppm"))))
+
+(defun metal-deps--poppler-description ()
+  "Ligne descriptive de Poppler dans l'Assistant (Windows seulement)."
+  (when (eq system-type 'windows-nt)
+    (if (and (not (executable-find "pdftotext"))
+             (metal-deps--pdftotext-msys2))
+        "Import de calendriers PDF — fourni par MSYS2"
+      "Import de calendriers PDF (pdftotext)")))
 
 (defun metal-deps--ghostscript-present-p ()
   "Retourne t si Ghostscript (gs) est installé.
@@ -3206,6 +3233,16 @@ images.  Sans Ghostscript, doc-view ne montre que le source brut.
                   (= 0 (call-process "brew" nil nil nil "list" "poppler")))
              (metal-console-lancer "brew uninstall poppler && brew autoremove" "*Poppler Uninstall*")
            (message "Poppler installé à l'extérieur de MetalEmacs. Désinstallez manuellement.")))
+        ('windows-nt
+         (let ((exe (executable-find "pdftotext")))
+           (cond
+            ((and exe (metal-deps--scoop-present-p)
+                  (string-match-p "/scoop/" (downcase exe)))
+             (metal-console-lancer "scoop uninstall poppler -p" "*Poppler Uninstall*"))
+            ((and (not exe) (metal-deps--pdftotext-msys2))
+             (message "Poppler est fourni par MSYS2 avec le serveur epdfinfo : désinstallez ce dernier."))
+            (t
+             (message "Poppler installé à l'extérieur de MetalEmacs. Désinstallez manuellement.")))))
         ('gnu/linux
          (if (= 0 (call-process "dpkg" nil nil nil "-s" "poppler-utils"))
              (metal-console-lancer "sudo apt purge poppler-utils -y && sudo apt autoremove -y" "*Poppler Uninstall*")
@@ -4361,14 +4398,18 @@ le catalogue d'agents et le CLI attendent tous deux `agy'."
     ;; comme Apple Silicon) : sous ce seuil la compilation depuis la source
     ;; est lente et fragile, et MetalEmacs se rabat sur le visionneur PDF
     ;; intégré `doc-view'.  Hors macOS, le seuil ne s'applique pas.
+    ;; Sous Windows, Poppler ne sert pas à pdf-tools (le serveur MSYS2
+    ;; apporte le sien) mais à l'import de calendriers PDF (pdftotext) :
+    ;; il est offert via Scoop, léger, pour ne pas imposer MSYS2 (~1 Go,
+    ;; hors des installations groupées) à une première installation.
     (:nom "Poppler" 
      :verifier metal-deps--poppler-present-p
      :installer metal-deps-installer-poppler 
      :desinstaller metal-deps-desinstaller-poppler
      :categorie pdf
-     :condition (lambda () (and (not (eq system-type 'windows-nt))
-                                (or (not (eq system-type 'darwin))
-                                    (metal-deps--macos-moderne-p)))))
+     :description metal-deps--poppler-description
+     :condition (lambda () (or (not (eq system-type 'darwin))
+                               (metal-deps--macos-moderne-p))))
     (:nom "pdf-tools" 
      :verifier metal-deps--epdfinfo-present-p
      :installer metal-deps-installer-pdf-tools 

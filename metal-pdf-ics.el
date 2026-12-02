@@ -21,7 +21,7 @@
 ;; - Chaque événement devient un événement « journée entière ».
 ;; - Une plage écrite dans le titre (« – 26 au 30 octobre »,
 ;;   « – 24 décembre 2026 au 3 janvier 2027 ») donne deux événements :
-;;   « Début — … » et « Fin — … » (voir `metal-pdf-ics-plages-debut-fin').
+;;   « …:Début » et « …:Fin » (voir `metal-pdf-ics-plages-debut-fin').
 ;; - Les puces (⋅) vont dans la description, avec leur imbrication.
 ;; - Le jour de semaine imprimé est vérifié contre la date calculée :
 ;;   toute discordance est signalée.
@@ -50,12 +50,12 @@ d'un jour, son début et sa fin. Nil : un seul événement sur plusieurs jours."
   :type 'boolean
   :group 'metal-pdf-ics)
 
-(defcustom metal-pdf-ics-format-debut "Début — %s"
+(defcustom metal-pdf-ics-format-debut "%s:Début"
   "Titre de l'événement qui marque le début d'une période (%s : son titre)."
   :type 'string
   :group 'metal-pdf-ics)
 
-(defcustom metal-pdf-ics-format-fin "Fin — %s"
+(defcustom metal-pdf-ics-format-fin "%s:Fin"
   "Titre de l'événement qui marque la fin d'une période (%s : son titre)."
   :type 'string
   :group 'metal-pdf-ics)
