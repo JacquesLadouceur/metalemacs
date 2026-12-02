@@ -308,6 +308,18 @@ Ignore les buffers spéciaux comme Treemacs, Dashboard, etc."
  kill-do-not-save-duplicates t
  )
 
+;; Après une réponse à une question oui/non, Emacs laisse « Question ? (y or n) y »
+;; dans la zone d'écho jusqu'au message suivant : on croirait qu'il faut
+;; répondre encore.  On efface la zone d'écho dès la réponse donnée (les
+;; messages émis ensuite par l'appelant s'affichent normalement).
+(defun metal--effacer-echo-apres-reponse (orig &rest args)
+  "Appelle ORIG avec ARGS, puis efface la question restée dans la zone d'écho."
+  (prog1 (apply orig args)
+    (message nil)))
+
+(advice-add 'y-or-n-p :around #'metal--effacer-echo-apres-reponse)
+(advice-add 'yes-or-no-p :around #'metal--effacer-echo-apres-reponse)
+
 (setq inhibit-startup-message t
       inhibit-startup-buffer-menu t)
 
