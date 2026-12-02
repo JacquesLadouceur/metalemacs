@@ -15,6 +15,9 @@
 ;;
 ;; - Le texte est extrait par « pdftotext -layout » (poppler), déjà
 ;;   présent là où pdf-tools est installé (Homebrew, MSYS2 UCRT64).
+;;   Sous Windows, le dossier bin de MSYS2 n'est pas dans le PATH :
+;;   pdftotext.exe est cherché à côté d'epdfinfo.exe (voir
+;;   `metal-pdf-ics--pdftotext').
 ;; - Chaque événement devient un événement « journée entière ».
 ;; - Une plage écrite dans le titre (« – 26 au 30 octobre »,
 ;;   « – 24 décembre 2026 au 3 janvier 2027 ») donne deux événements :
@@ -98,13 +101,39 @@ avant cette colonne."
 ;; Extraction du texte
 ;; ------------------------------------------------------------------
 
+(declare-function metal-pdf-serveur-programme "metal-pdf-serveur")
+
+(defun metal-pdf-ics--pdftotext-msys2 ()
+  "Chemin de pdftotext.exe fourni par MSYS2, ou nil.
+Le paquet du serveur epdfinfo tire poppler, dont les utilitaires
+s'installent dans le même dossier bin (ucrt64/bin) que epdfinfo.exe.
+Ce dossier n'est pas dans le PATH : il faut l'y chercher.  Le binaire
+y côtoie ses DLL, il se lance donc tel quel."
+  (when (and (eq system-type 'windows-nt)
+             (or (fboundp 'metal-pdf-serveur-programme)
+                 (require 'metal-pdf-serveur nil t)))
+    (let ((epdfinfo (metal-pdf-serveur-programme)))
+      (when epdfinfo
+        (let ((exe (expand-file-name "pdftotext.exe"
+                                     (file-name-directory epdfinfo))))
+          (and (file-executable-p exe) exe))))))
+
+(defun metal-pdf-ics--pdftotext ()
+  "Chemin de l'exécutable pdftotext, ou erreur explicite.
+Ordre : `metal-pdf-ics-pdftotext' (chemin ou nom dans le PATH), puis,
+sous Windows, le pdftotext.exe de MSYS2."
+  (or (executable-find metal-pdf-ics-pdftotext)
+      (metal-pdf-ics--pdftotext-msys2)
+      (user-error
+       (if (eq system-type 'windows-nt)
+           "pdftotext introuvable : installer le « Serveur epdfinfo » (MSYS2) dans l'Assistant, section PDF"
+         "pdftotext introuvable : installer Poppler (voir l'Assistant)"))))
+
 (defun metal-pdf-ics--texte (pdf)
   "Retourne le texte de PDF, mise en page conservée."
-  (unless (executable-find metal-pdf-ics-pdftotext)
-    (user-error "pdftotext introuvable : installer poppler (voir l'Assistant)"))
   (with-temp-buffer
     (let* ((coding-system-for-read 'utf-8)
-           (code (call-process metal-pdf-ics-pdftotext nil t nil
+           (code (call-process (metal-pdf-ics--pdftotext) nil t nil
                                "-layout" "-enc" "UTF-8"
                                (expand-file-name pdf) "-")))
       (unless (eq code 0)
