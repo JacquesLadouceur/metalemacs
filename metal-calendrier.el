@@ -17,6 +17,16 @@
 ;; (unless (file-directory-p metal-calendrier-directory)
 ;;   (make-directory metal-calendrier-directory t))
 
+(require 'cl-lib)
+(require 'subr-x)
+
+(declare-function treemacs-current-button "treemacs-core-utils")
+(declare-function treemacs-button-get "treemacs-core-utils")
+(declare-function treemacs-refresh "treemacs")
+(declare-function dired-get-filename "dired")
+(declare-function metal-pdf-ics-convertir "metal-pdf-ics")
+(defvar treemacs-mode-map)
+
 ;; --- DOSSIER CENTRALISÉ POUR TOUS LES CALENDRIERS ---
 (defvar metal-calendrier-directory
   (expand-file-name "Documents/MetalEmacs/calendriers" (getenv "HOME"))
@@ -139,188 +149,216 @@
 
 ;; Variable pour stocker la dernière URL utilisée
 (defcustom metal-calendrier-derniere-url-ics ""
-  "Dernière URL de calendrier ICS importée"
+  "Dernière source ICS importée (URL ou fichier local)."
   :type 'string
   :group 'calendar)
 
-;; Fonction pour importer un calendrier ICS dans calendrier.org
-(defun metal-calendrier-importer-ics ()
-  "Importe un calendrier ICS dans le fichier calendrier.org"
+;; ------------------------------------------------------------------
+;; Importation ICS : fichier local (Treemacs, Dired, tampon) ou URL
+;; ------------------------------------------------------------------
+
+(defun metal-calendrier--url-p (source)
+  (string-match-p "\\`https?://\\|\\`webcal://" source))
+
+(defun metal-calendrier--ics-desechapper (s)
+  "Retire les échappements RFC 5545 de S (\\n, \\, \; \\\\)."
+  (and s (replace-regexp-in-string
+          "\\\\\\([nN,;\\\\]\\)"
+          (lambda (m) (let ((c (aref m 1)))
+                        (if (memq c '(?n ?N)) "\n" (string c))))
+          s t t)))
+
+(defun metal-calendrier--ics-date (brut)
+  "Retourne (DATE . HEURE) d'une valeur DTSTART/DTEND brute, ou nil.
+DATE au format AAAA-MM-JJ ; HEURE « HH:MM » ou nil (journée entière)."
+  (when (and brut (string-match "\\([0-9]\\{4\\}\\)\\([0-9]\\{2\\}\\)\\([0-9]\\{2\\}\\)\\(?:T\\([0-9]\\{2\\}\\)\\([0-9]\\{2\\}\\)\\)?" brut))
+    (cons (format "%s-%s-%s" (match-string 1 brut) (match-string 2 brut)
+                  (match-string 3 brut))
+          (and (match-string 4 brut)
+               (format "%s:%s" (match-string 4 brut) (match-string 5 brut))))))
+
+(defun metal-calendrier--jour-precedent (date)
+  "DATE (AAAA-MM-JJ) moins un jour."
+  (format-time-string "%Y-%m-%d"
+                      (time-subtract (date-to-time (concat date " 12:00:00"))
+                                     (* 24 3600))))
+
+(defun metal-calendrier--lire-ics (fichier)
+  "Liste des événements (TITRE DTSTART DTEND DESCRIPTION) de FICHIER."
+  (let (evenements)
+    (with-temp-buffer
+      (let ((coding-system-for-read 'utf-8))
+        (insert-file-contents fichier))
+      ;; Déplier les lignes de continuation (RFC 5545)
+      (goto-char (point-min))
+      (while (re-search-forward "\r?\n[ \t]" nil t) (replace-match ""))
+      (goto-char (point-min))
+      (while (re-search-forward "^BEGIN:VEVENT" nil t)
+        (let ((debut (point))
+              (fin (save-excursion (re-search-forward "^END:VEVENT" nil t))))
+          (when fin
+            (cl-flet ((champ (nom)
+                        (save-excursion
+                          (goto-char debut)
+                          (when (re-search-forward
+                                 (concat "^" nom "\\(?:;[^:\r\n]*\\)?:\\([^\r\n]*\\)")
+                                 fin t)
+                            (match-string 1)))))
+              (let ((titre (champ "SUMMARY")) (dtstart (champ "DTSTART")))
+                (when (and titre dtstart)
+                  (push (list (metal-calendrier--ics-desechapper titre)
+                              dtstart (champ "DTEND")
+                              (metal-calendrier--ics-desechapper
+                               (champ "DESCRIPTION")))
+                        evenements))))
+            (goto-char fin)))))
+    (nreverse evenements)))
+
+(defun metal-calendrier--horodatage (dtstart dtend)
+  "Horodatage Org pour l'intervalle DTSTART–DTEND (valeurs ICS brutes).
+Retourne (TYPE . CHAÎNE), TYPE valant `planifie' ou `plage'."
+  (let* ((d (metal-calendrier--ics-date dtstart))
+         (f (metal-calendrier--ics-date dtend)))
+    (cond
+     ((null d) nil)
+     ;; Journée(s) entière(s) : DTEND est exclusif.
+     ((null (cdr d))
+      (let ((dernier (and f (metal-calendrier--jour-precedent (car f)))))
+        (if (and dernier (string< (car d) dernier))
+            (cons 'plage (format "<%s>--<%s>" (car d) dernier))
+          (cons 'planifie (format "<%s>" (car d))))))
+     ;; Avec heures
+     ((and f (cdr f) (string= (car d) (car f)))
+      (cons 'planifie (format "<%s %s-%s>" (car d) (cdr d) (cdr f))))
+     ((and f (cdr f))
+      (cons 'plage (format "<%s %s>--<%s %s>" (car d) (cdr d) (car f) (cdr f))))
+     (t (cons 'planifie (format "<%s %s>" (car d) (cdr d)))))))
+
+(defun metal-calendrier--importer-source (source)
+  "Importe dans calendrier.org le calendrier ICS SOURCE (URL ou fichier).
+Retourne le nombre d'événements importés."
+  (let* ((url-p (metal-calendrier--url-p source))
+         (fichier (if url-p
+                      (let ((tmp (make-temp-file "metal-ics" nil ".ics")))
+                        (message "Téléchargement du calendrier…")
+                        (url-copy-file (replace-regexp-in-string
+                                        "\\`webcal://" "https://" source)
+                                       tmp t)
+                        tmp)
+                    (expand-file-name source)))
+         (evenements (metal-calendrier--lire-ics fichier))
+         (n 0))
+    (with-current-buffer (find-file-noselect metal-calendrier-fichier-org)
+      (goto-char (point-max))
+      (insert "\n* Importation " (format-time-string "%Y-%m-%d %H:%M") "\n"
+              "  Source : " (if url-p source (abbreviate-file-name fichier))
+              "\n\n")
+      (dolist (ev evenements)
+        (pcase-let* ((`(,titre ,dtstart ,dtend ,desc) ev)
+                     (h (metal-calendrier--horodatage dtstart dtend)))
+          (when h
+            (setq n (1+ n))
+            (insert "** " (replace-regexp-in-string "\n" " " titre) "\n")
+            (insert (if (eq (car h) 'planifie)
+                        (format "   SCHEDULED: %s\n" (cdr h))
+                      (format "   %s\n" (cdr h))))
+            (when (and desc (not (string-blank-p desc)))
+              (dolist (l (split-string desc "\n"))
+                (insert "   " l "\n")))
+            (insert "\n"))))
+      (save-buffer))
+    (when url-p (delete-file fichier))
+    (customize-save-variable 'metal-calendrier-derniere-url-ics
+                             (if url-p source fichier))
+    n))
+
+(defun metal-calendrier--ics-au-point ()
+  "Fichier .ics sélectionné (Treemacs, Dired) ou visité, sinon nil."
+  (let ((f (cond ((and (derived-mode-p 'treemacs-mode)
+                       (fboundp 'treemacs-current-button))
+                  (let ((b (treemacs-current-button)))
+                    (and b (treemacs-button-get b :path))))
+                 ((derived-mode-p 'dired-mode) (dired-get-filename nil t))
+                 (t (buffer-file-name)))))
+    (and f (stringp f) (string-match-p "\\.ics\\'" f) f)))
+
+(defun metal-calendrier-importer-ics (&optional source)
+  "Importe un calendrier ICS dans calendrier.org.
+Sans SOURCE : le fichier .ics sélectionné dans Treemacs ou Dired (ou
+visité dans le tampon courant) ; sinon, demande un fichier ou une URL."
   (interactive)
   (require 'icalendar)
-  (let* ((url (read-string "URL du calendrier ICS à importer: "))
-         (temp-ics (make-temp-file "calfw-ics" nil ".ics"))
-         (coding-system-for-read 'utf-8)
-         (coding-system-for-write 'utf-8))
-    (message "Téléchargement du calendrier...")
+  (let ((source
+         (or source
+             (metal-calendrier--ics-au-point)
+             (pcase (car (read-multiple-choice
+                          "Importer depuis "
+                          '((?f "fichier" "Fichier .ics sur cet ordinateur")
+                            (?u "URL" "Adresse web du calendrier"))))
+               (?f (read-file-name "Fichier ICS : " nil nil t nil
+                                   (lambda (f) (or (file-directory-p f)
+                                                   (string-match-p "\\.ics\\'" f)))))
+               (?u (read-string "URL du calendrier ICS : "))))))
     (condition-case err
-        (progn
-          ;; Sauvegarder l'URL pour la synchronisation
-          (customize-save-variable 'metal-calendrier-derniere-url-ics url)
-          
-          (url-copy-file url temp-ics t)
-          (message "✓ Calendrier téléchargé")
-          
-          ;; Parser le fichier ICS
-          (let ((events '())
-                (org-icalendar-timezone "America/New_York"))
-            (with-temp-buffer
-              (let ((coding-system-for-read 'utf-8))
-                (insert-file-contents temp-ics))
-              (decode-coding-region (point-min) (point-max) 'utf-8)
-              
-              ;; Déplier les lignes de continuation ICS (RFC 5545)
-              ;; Les lignes longues sont pliées avec \r\n suivi d'un espace ou tab
-              (goto-char (point-min))
-              (while (re-search-forward "\r?\n[ \t]" nil t)
-                (replace-match ""))
-              
-              (goto-char (point-min))
-              
-              ;; Extraire tous les événements
-              (while (re-search-forward "BEGIN:VEVENT" nil t)
-                (let ((event-start (match-beginning 0))
-                      event-end summary dtstart dtend description)
-                  (when (re-search-forward "END:VEVENT" nil t)
-                    (setq event-end (match-end 0))
-                    (save-excursion
-                      (goto-char event-start)
-                      (when (re-search-forward "SUMMARY:\\(.*\\)" event-end t)
-                        (setq summary (match-string 1)))
-                      (goto-char event-start)
-                      (when (re-search-forward "DESCRIPTION:\\(.*\\)" event-end t)
-                        (setq description (match-string 1)))
-                      (goto-char event-start)
-                      (when (re-search-forward "DTSTART[;:]\\([^\n]+\\)" event-end t)
-                        (setq dtstart (match-string 1)))
-                      (goto-char event-start)
-                      (when (re-search-forward "DTEND[;:]\\([^\n]+\\)" event-end t)
-                        (setq dtend (match-string 1))))
-                    (when (and summary dtstart)
-                      (push (list summary dtstart dtend description) events))))))
-            
-            ;; Ajouter les événements à calendrier.org
-            (with-current-buffer (find-file-noselect metal-calendrier-fichier-org)
-              (goto-char (point-max))
-              (insert "\n* Importation " (format-time-string "%Y-%m-%d %H:%M") "\n")
-              (insert "  Source: " url "\n\n")
-              (dolist (event (nreverse events))
-                (let* ((summary (car event))
-                       (dtstart-raw (cadr event))
-                       (description (cadddr event))
-                       (date-str (if (string-match "^\\([0-9]\\{8\\}\\)T?\\([0-9]*\\)" dtstart-raw)
-                                    (let ((d (match-string 1 dtstart-raw))
-                                          (time (match-string 2 dtstart-raw)))
-                                      (if (and time (> (length time) 0))
-                                          (format "%s-%s-%s %s:%s"
-                                                  (substring d 0 4)
-                                                  (substring d 4 6)
-                                                  (substring d 6 8)
-                                                  (substring time 0 2)
-                                                  (substring time 2 4))
-                                        (format "%s-%s-%s"
-                                                (substring d 0 4)
-                                                (substring d 4 6)
-                                                (substring d 6 8))))
-                                  nil)))
-                  (when date-str
-                    (insert (format "** %s\n" summary))
-                    (insert (format "   SCHEDULED: <%s>\n" date-str))
-                    (when description
-                      (insert (format "   %s\n" description)))
-                    (insert "\n"))))
-              (save-buffer))
-            
-            (message "✓ %d événements importés dans %s" 
-                     (length events) 
-                     metal-calendrier-fichier-org)
-            (when (y-or-n-p "Ouvrir le calendrier maintenant ? ")
-              (metal-calendrier-ouvrir))))
-      (error (message "✗ Erreur lors de l'importation: %s" err)))))
+        (let ((n (metal-calendrier--importer-source source)))
+          (message "✓ %d événements importés dans %s" n
+                   (file-name-nondirectory metal-calendrier-fichier-org))
+          (when (y-or-n-p "Ouvrir le calendrier maintenant ? ")
+            (metal-calendrier-ouvrir)))
+      (error (message "✗ Erreur lors de l'importation : %s"
+                      (error-message-string err))))))
 
 ;; Fonction pour synchroniser (ré-importer) le calendrier ICS
 (defun metal-calendrier-synchroniser ()
-  "Synchronise le calendrier en ré-important le ICS (écrase l'importation précédente)"
+  "Ré-importe la dernière source ICS (fichier ou URL) en remplaçant les
+importations précédentes."
   (interactive)
   (if (string-empty-p metal-calendrier-derniere-url-ics)
-      (message "Aucune URL sauvegardée. Utilise d'abord M-x metal-calendrier-importer-ics")
+      (message "Aucune source sauvegardée. Utilise d'abord M-x metal-calendrier-importer-ics")
     (when (y-or-n-p "Cela va remplacer les événements importés. Continuer ? ")
-      ;; Supprimer les anciennes importations
       (with-current-buffer (find-file-noselect metal-calendrier-fichier-org)
         (goto-char (point-min))
         (while (re-search-forward "^\\* Importation [0-9]\\{4\\}" nil t)
+          (beginning-of-line)
           (org-cut-subtree))
         (save-buffer))
-      ;; Ré-importer
-      (metal-calendrier-importer-ics-avec-url metal-calendrier-derniere-url-ics))))
-
-;; Version interne qui utilise une URL fournie
-(defun metal-calendrier-importer-ics-avec-url (url)
-  "Importe un calendrier ICS depuis une URL vers calendrier.org"
-  (let ((temp-ics (make-temp-file "calfw-ics" nil ".ics"))
-        (coding-system-for-read 'utf-8))
-    (url-copy-file url temp-ics t)
-    (require 'icalendar)
-    (let ((events '()))
-      (with-temp-buffer
-        (insert-file-contents temp-ics)
-        (decode-coding-region (point-min) (point-max) 'utf-8)
-        
-        ;; Déplier les lignes de continuation ICS (RFC 5545)
-        (goto-char (point-min))
-        (while (re-search-forward "\r?\n[ \t]" nil t)
-          (replace-match ""))
-        
-        (goto-char (point-min))
-        (while (re-search-forward "BEGIN:VEVENT" nil t)
-          (let ((event-start (match-beginning 0))
-                event-end summary dtstart description)
-            (when (re-search-forward "END:VEVENT" nil t)
-              (setq event-end (match-end 0))
-              (save-excursion
-                (goto-char event-start)
-                (when (re-search-forward "SUMMARY:\\(.*\\)" event-end t)
-                  (setq summary (match-string 1)))
-                (goto-char event-start)
-                (when (re-search-forward "DESCRIPTION:\\(.*\\)" event-end t)
-                  (setq description (match-string 1)))
-                (goto-char event-start)
-                (when (re-search-forward "DTSTART[;:]\\([^\n]+\\)" event-end t)
-                  (setq dtstart (match-string 1))))
-              (when (and summary dtstart)
-                (push (list summary dtstart description) events))))))
-      
-      (with-current-buffer (find-file-noselect metal-calendrier-fichier-org)
-        (goto-char (point-max))
-        (insert "\n* Importation " (format-time-string "%Y-%m-%d %H:%M") "\n\n")
-        (dolist (event (nreverse events))
-          (let* ((summary (car event))
-                 (dtstart-raw (cadr event))
-                 (description (caddr event))
-                 (date-str (if (string-match "^\\([0-9]\\{8\\}\\)T?\\([0-9]*\\)" dtstart-raw)
-                              (let ((d (match-string 1 dtstart-raw))
-                                    (time (match-string 2 dtstart-raw)))
-                                (if (and time (> (length time) 0))
-                                    (format "%s-%s-%s %s:%s"
-                                            (substring d 0 4)
-                                            (substring d 4 6)
-                                            (substring d 6 8)
-                                            (substring time 0 2)
-                                            (substring time 2 4))
-                                  (format "%s-%s-%s"
-                                          (substring d 0 4)
-                                          (substring d 4 6)
-                                          (substring d 6 8))))
-                            nil)))
-            (when date-str
-              (insert (format "** %s\n" summary))
-              (insert (format "   SCHEDULED: <%s>\n" date-str))
-              (when description
-                (insert (format "   %s\n" description)))
-              (insert "\n"))))
-        (save-buffer))
-      (message "✓ %d événements importés" (length events))
+      (message "✓ %d événements importés"
+               (metal-calendrier--importer-source metal-calendrier-derniere-url-ics))
       (metal-calendrier-ouvrir))))
+
+;; Compatibilité avec l'ancien nom
+(defun metal-calendrier-importer-ics-avec-url (url)
+  "Importe le calendrier ICS URL (fichier ou adresse web) et ouvre le calendrier."
+  (metal-calendrier--importer-source url)
+  (metal-calendrier-ouvrir))
+
+;; ------------------------------------------------------------------
+;; Treemacs : « I » importe le .ics sélectionné (ou convertit un PDF)
+;; ------------------------------------------------------------------
+
+(defun metal-calendrier-treemacs-importer ()
+  "Importe dans le calendrier le fichier sélectionné dans Treemacs.
+Un .ics est importé directement ; un PDF de calendrier est d'abord
+converti en .ics (à côté du PDF) par metal-pdf-ics."
+  (interactive)
+  (let* ((b (treemacs-current-button))
+         (chemin (and b (treemacs-button-get b :path)))
+         (ext (downcase (or (and (stringp chemin) (file-name-extension chemin)) ""))))
+    (pcase ext
+      ("ics" (metal-calendrier-importer-ics chemin))
+      ("pdf"
+       (unless (fboundp 'metal-pdf-ics-convertir)
+         (load (expand-file-name "metal-pdf-ics.el" user-emacs-directory) nil t))
+       (let ((ics (metal-pdf-ics-convertir chemin)))
+         (when ics
+           (treemacs-refresh)
+           (when (y-or-n-p (format "Importer %s dans le calendrier ? "
+                                   (file-name-nondirectory ics)))
+             (metal-calendrier-importer-ics ics)))))
+      (_ (user-error "Placez le curseur sur un fichier .ics ou .pdf dans Treemacs")))))
+
+(with-eval-after-load 'treemacs
+  (define-key treemacs-mode-map (kbd "I") #'metal-calendrier-treemacs-importer))
 
 ;; Configuration pour Org-mode
 (with-eval-after-load 'org
@@ -510,19 +548,89 @@
           (insert "──────────────────────────────────────────────────────────────-----------──────────────\n"))
         (goto-char (point-min))))))
 
+(defun metal-calendrier--fenetre-principale ()
+  "Fenêtre où ouvrir le calendrier : jamais Treemacs ni une fenêtre latérale."
+  (if (or (window-minibuffer-p)
+          (window-dedicated-p)
+          (window-parameter nil 'window-side)
+          (derived-mode-p 'treemacs-mode))
+      (or (get-largest-window nil nil t) (selected-window))
+    (selected-window)))
+
+(defvar-local metal-calendrier--dims nil
+  "Dimensions (LARGEUR . HAUTEUR) du dernier rendu du calendrier.")
+
+(defun metal-calendrier--ajuster ()
+  "Redessine *Calendrier* à la taille de la fenêtre qui l'affiche."
+  (let* ((buf (get-buffer "*Calendrier*"))
+         (win (and buf (get-buffer-window buf))))
+    (when (and win (fboundp 'calfw-refresh-calendar-buffer))
+      (with-selected-window win
+        (let ((dims (cons (window-body-width) (window-body-height))))
+          (unless (equal dims metal-calendrier--dims)
+            (setq metal-calendrier--dims dims)
+            (let ((pt (point)))
+              (calfw-refresh-calendar-buffer nil)
+              (goto-char (min pt (point-max))))))))))
+
+(defvar metal-calendrier--minuterie nil)
+
+(defun metal-calendrier--taille-changee (&rest _)
+  "Redessine le calendrier peu après un changement de taille de fenêtre."
+  (when (timerp metal-calendrier--minuterie)
+    (cancel-timer metal-calendrier--minuterie))
+  (setq metal-calendrier--minuterie
+        (run-with-idle-timer 0.2 nil #'metal-calendrier--ajuster)))
+
+(add-hook 'calfw-calendar-mode-hook
+          (lambda ()
+            (add-hook 'window-size-change-functions
+                      #'metal-calendrier--taille-changee nil t)))
+
+(defun metal-calendrier--priorite (texte)
+  "Rang d'affichage de TEXTE dans une case (plus petit = plus haut).
+0 : début ou fin de période (« Début — », « Fin — ») et titres en
+    majuscules (congés, fêtes) ; 1 : autre titre commençant par
+    « Début » ou « Fin » ; 2 : le reste."
+  (let ((s (string-trim (substring-no-properties texte)))
+        (case-fold-search nil))
+    (cond
+     ((or (string-prefix-p (car (split-string metal-calendrier-format-debut "%s")) s)
+          (string-prefix-p (car (split-string metal-calendrier-format-fin "%s")) s)
+          (and (string-match-p "[[:upper:]]\\{3\\}" s)
+               (not (string-match-p "[[:lower:]]" s))))
+      0)
+     ((string-match-p "\\`\\(Début\\|Fin\\)\\b" s) 1)
+     (t 2))))
+
+(defun metal-calendrier--trier (x y)
+  "Tri des événements d'une case : priorité, puis ordre habituel de calfw.
+Quand une case déborde, les débuts, fins et congés restent visibles."
+  (let ((px (metal-calendrier--priorite x))
+        (py (metal-calendrier--priorite y)))
+    (if (/= px py)
+        (< px py)
+      (calfw-sorter-start-time x y))))
+
 (defun metal-calendrier-ouvrir ()
-  "Ouvre le calendrier calfw"
+  "Ouvre le calendrier calfw dans la fenêtre principale."
   (interactive)
   ;; Tuer l'ancien buffer s'il existe pour éviter les doublons
   (when (get-buffer "*Calendrier*")
     (kill-buffer "*Calendrier*"))
+  ;; calfw calcule la grille d'après la fenêtre sélectionnée :
+  ;; on sélectionne d'abord la fenêtre principale (pas Treemacs).
+  (select-window (metal-calendrier--fenetre-principale))
   (calfw-open-calendar-buffer
+   :sorter #'metal-calendrier--trier
    :contents-sources
    (list
     (calfw-org-create-source (org-agenda-files) "Agenda" "DarkOrange")))
   (when (get-buffer "*cfw-calendar*")
     (with-current-buffer "*cfw-calendar*"
       (rename-buffer "*Calendrier*" t)))
+  ;; Si display-buffer-alist l'a placé ailleurs, ajuster à cette fenêtre.
+  (metal-calendrier--ajuster)
   ;; Ajouter la légende après un court délai pour s'assurer que le buffer est prêt
   (run-with-timer 0.1 nil #'metal-calendrier-ajouter-legende))
 
@@ -537,14 +645,86 @@
 
 (with-eval-after-load 'calfw
   (defun calfw--render-truncate (org limit-width &optional ellipsis)
-    "Truncate string ORG with ASCII ellipsis."
+    "Tronque ORG à LIMIT-WIDTH ; « ... » seulement si ELLIPSIS est non nil.
+Sans ELLIPSIS (bandeaux d'événements sur plusieurs jours), calfw poursuit
+le titre dans la case suivante : on coupe donc sans points de suspension."
     (when (and org (> (length org) 0))
+      (setq org (replace-regexp-in-string "\n" " " org))
       (if (< limit-width (string-width org))
-          (concat (truncate-string-to-width
-                   (substring org 0) (max 0 (- limit-width 3)) 0 nil nil)
-                  "...")
+          (let ((str (if ellipsis
+                         (concat (truncate-string-to-width
+                                  (substring org 0) (max 0 (- limit-width 3)) 0 nil nil)
+                                 "...")
+                       (truncate-string-to-width (substring org 0) limit-width 0 nil nil))))
+            (unless (get-text-property 0 'help-echo str)
+              (setq str (propertize str 'help-echo org)))
+            str)
         org))))
 
+
+
+;; Plages de dates : au lieu d'un bandeau sur plusieurs jours, calfw
+;; affiche « Début — titre » le premier jour et « Fin — titre » le dernier.
+;; S'applique à toute plage Org <début>--<fin> du calendrier (importée ou
+;; saisie à la main) ; calendrier.org n'est pas modifié.
+
+(defcustom metal-calendrier-plages-debut-fin t
+  "Non nil : afficher une plage de dates par son début et sa fin."
+  :type 'boolean
+  :group 'calendar)
+
+(defcustom metal-calendrier-format-debut "Début — %s"
+  "Libellé du premier jour d'une plage (%s : le titre)."
+  :type 'string
+  :group 'calendar)
+
+(defcustom metal-calendrier-format-fin "Fin — %s"
+  "Libellé du dernier jour d'une plage (%s : le titre)."
+  :type 'string
+  :group 'calendar)
+
+(defun metal-calendrier--plages-debut-fin (items)
+  "Garde, pour chaque plage d'ITEMS, seulement son premier et son dernier jour.
+Les jours gardés sont marqués (propriété `metal-plage') et perdent la
+propriété `extra' : calfw-org les traite alors comme des événements d'un jour."
+  (if (not metal-calendrier-plages-debut-fin)
+      items
+    (cl-loop
+     for i in items
+     for extra = (get-text-property 0 'extra i)
+     for n = (and (stringp extra)
+                  (string-match "(\\([0-9]+\\)/\\([0-9]+\\)): " extra)
+                  (cons (string-to-number (match-string 1 extra))
+                        (string-to-number (match-string 2 extra))))
+     if (or (null n) (= (cdr n) 1))
+     collect i
+     else if (memq (car n) (list 1 (cdr n)))
+     collect (let ((c (copy-sequence i)))
+               (put-text-property 0 (length c) 'extra nil c)
+               (put-text-property 0 (length c) 'metal-plage
+                                  (if (= (car n) 1) 'debut 'fin) c)
+               c))))
+
+(defun metal-calendrier--libelle-plage (orig item)
+  "Préfixe « Début — » ou « Fin — » au titre d'un jour de plage."
+  (let ((texte (funcall orig item))
+        (bout (get-text-property 0 'metal-plage item)))
+    (if (not bout)
+        texte
+      (let ((fmt (if (eq bout 'debut)
+                     metal-calendrier-format-debut
+                   metal-calendrier-format-fin)))
+        ;; Pas de double préfixe si le titre commence déjà ainsi
+        (if (string-prefix-p (car (split-string fmt "%s")) texte)
+            texte
+          (apply #'propertize (format fmt (substring-no-properties texte))
+                 (text-properties-at 0 texte)))))))
+
+(with-eval-after-load 'calfw-org
+  (advice-add 'calfw-org--collect-schedules-period :filter-return
+              #'metal-calendrier--plages-debut-fin)
+  (advice-add 'calfw-org-summary-format :around
+              #'metal-calendrier--libelle-plage))
 
 ;; =====================================================
 ;; RACCOURCIS DANS LE CALENDRIER

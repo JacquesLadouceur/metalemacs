@@ -1683,6 +1683,7 @@ Raccourci Treemacs : M (Shift+M)"
 
 
 (load (expand-file-name "metal-calendrier.el" user-emacs-directory))
+(load (expand-file-name "metal-pdf-ics.el" user-emacs-directory))
 
 
 ;; Calendrier Fin
