@@ -234,8 +234,27 @@ Retourne (TYPE . CHAÎNE), TYPE valant `planifie' ou `plage'."
       (cons 'plage (format "<%s %s>--<%s %s>" (car d) (cdr d) (car f) (cdr f))))
      (t (cons 'planifie (format "<%s %s>" (car d) (cdr d)))))))
 
+(defun metal-calendrier--retirer-importations (libelle)
+  "Retire du tampon courant les sections « * Importation » de source LIBELLE.
+Retourne le nombre de sections retirées."
+  (let ((n 0))
+    (save-excursion
+      (goto-char (point-min))
+      (while (re-search-forward "^\\* Importation [0-9]\\{4\\}" nil t)
+        (let ((debut (line-beginning-position)))
+          (forward-line 1)
+          (if (looking-at (concat "[ \t]*Source : " (regexp-quote libelle)
+                                  "[ \t]*$"))
+              (progn
+                (goto-char debut)
+                (org-cut-subtree)
+                (setq n (1+ n)))
+            (goto-char (line-end-position))))))
+    n))
+
 (defun metal-calendrier--importer-source (source)
   "Importe dans calendrier.org le calendrier ICS SOURCE (URL ou fichier).
+Une importation antérieure de la même source est remplacée, pas doublée.
 Retourne le nombre d'événements importés."
   (let* ((url-p (metal-calendrier--url-p source))
          (fichier (if url-p
@@ -247,11 +266,16 @@ Retourne le nombre d'événements importés."
                         tmp)
                     (expand-file-name source)))
          (evenements (metal-calendrier--lire-ics fichier))
+         (libelle (if url-p source (abbreviate-file-name fichier)))
          (n 0))
     (with-current-buffer (find-file-noselect metal-calendrier-fichier-org)
+      (let ((retirees (metal-calendrier--retirer-importations libelle)))
+        (when (> retirees 0)
+          (message "Importation précédente de %s remplacée"
+                   (file-name-nondirectory libelle))))
       (goto-char (point-max))
       (insert "\n* Importation " (format-time-string "%Y-%m-%d %H:%M") "\n"
-              "  Source : " (if url-p source (abbreviate-file-name fichier))
+              "  Source : " libelle
               "\n\n")
       (dolist (ev evenements)
         (pcase-let* ((`(,titre ,dtstart ,dtend ,desc) ev)
@@ -366,6 +390,83 @@ converti en .ics (à côté du PDF) par metal-pdf-ics."
         '(:deadline :scheduled :timestamp)))
 
 ;; Fonction pour ajouter un événement dans le calendrier
+;; ------------------------------------------------------------------
+;; Clic : nom de jour → vue Semaine ; case → vue Jour ; en vue Jour, ouvrir Org
+;; ------------------------------------------------------------------
+;; calfw-org pose sur chaque événement un keymap dont mouse-1 et RET
+;; ouvrent calendrier.org.  On les redirige : en vue Mois ou Semaine, le
+;; clic (sur un événement comme dans le vide d'une case) affiche cette
+;; journée en vue Jour, dans le même tampon ; en vue Jour, un clic sur
+;; un événement ouvre son entrée Org comme avant.
+
+(declare-function calfw-org-onclick "calfw-org")
+(declare-function calfw-cp-get-component "calfw")
+(declare-function calfw-cp-set-view "calfw")
+(declare-function calfw-cp-goto-date "calfw")
+(declare-function calfw-component-view "calfw")
+(declare-function calfw--cursor-to-date "calfw")
+(declare-function calfw-cursor-to-nearest-date "calfw")
+
+(defun metal-calendrier--sur-entete-p ()
+  "Non nil si le point est sur la ligne des noms de jours (« Mardi »…)."
+  (and (not (get-text-property (point) 'cfw:date))
+       (let ((ligne (buffer-substring-no-properties
+                     (line-beginning-position) (line-end-position))))
+         (and (not (text-property-not-all (line-beginning-position)
+                                          (line-end-position) 'cfw:date nil))
+              (cl-some (lambda (nom) (string-match-p (regexp-quote nom) ligne))
+                       calendar-day-name-array)))))
+
+(defun metal-calendrier-activer (&optional date-courante)
+  "Agir selon l'endroit du point dans le calendrier.
+Nom de jour (en-tête) : vue Semaine de DATE-COURANTE (la date choisie
+avant le clic).  Hors vue Jour : vue Jour de la date au point.  En vue
+Jour, sur un événement : ouvrir l'entrée Org."
+  (interactive)
+  (let ((cp (calfw-cp-get-component)))
+    (cond
+     ((null cp) (calfw-org-onclick))
+     ((metal-calendrier--sur-entete-p)
+      (let ((date (or date-courante (calfw-cursor-to-nearest-date))))
+        (calfw-cp-set-view cp 'week)
+        (when date
+          (calfw-cp-goto-date cp date t))))
+     ((eq (calfw-component-view cp) 'day)
+      ;; Seulement sur un événement : le vide de la journée ne fait rien.
+      (when (or (get-text-property (point) 'cfw:org-h-beg)
+                (get-text-property (point) 'org-marker))
+        (calfw-org-onclick)))
+     (t
+      (let ((date (or (calfw--cursor-to-date)
+                      (calfw-cursor-to-nearest-date))))
+        (calfw-cp-set-view cp 'day)
+        (when date
+          (calfw-cp-goto-date cp date t)))))))
+
+(defun metal-calendrier-clic (event)
+  "Clic de souris : place le point sous EVENT, puis `metal-calendrier-activer'.
+La date choisie avant le clic sert à la vue Semaine si on clique sur un
+nom de jour, qui ne porte pas de date."
+  (interactive "e")
+  (let ((avant (and (derived-mode-p 'calfw-calendar-mode)
+                    (ignore-errors (calfw-cursor-to-nearest-date)))))
+    (mouse-set-point event)
+    (metal-calendrier-activer avant)))
+
+(with-eval-after-load 'calfw-org
+  (define-key calfw-org-text-keymap [mouse-1] #'metal-calendrier-clic)
+  (define-key calfw-org-text-keymap (kbd "RET") #'metal-calendrier-activer))
+
+(with-eval-after-load 'calfw
+  (define-key calfw-calendar-mode-map [mouse-1] #'metal-calendrier-clic)
+  ;; Barre de vues en français : Jour, Semaine, Mois.
+  (setq calfw-toolbar-buttons
+        '((("Aujourd'hui" . calfw-navi-goto-today-command))
+          .
+          (("Jour" . (:view day))
+           ("Semaine" . (:view week))
+           ("Mois" . (:view month))))))
+
 (defun metal-calendrier-ajouter-evenement ()
   "Ajoute un événement Org à la date sélectionnée"
   (interactive)
@@ -511,7 +612,11 @@ converti en .ics (à côté du PDF) par metal-pdf-ics."
             (local-set-key (kbd "s") 'metal-calendrier-sync-et-rafraichir)
             (local-set-key (kbd "g") 'calfw-org-goto-date)
             (local-set-key (kbd "q") 'metal-calendrier-quitter)
-            (local-set-key (kbd "RET") 'calfw-show-details-command)
+            (local-set-key (kbd "RET") 'metal-calendrier-activer)
+            (local-set-key (kbd "+") 'metal-calendrier-police-plus)
+            (local-set-key (kbd "-") 'metal-calendrier-police-moins)
+            (local-set-key (kbd "=") 'metal-calendrier-police-normale)
+            (metal-calendrier--appliquer-echelle)
             ;; Ajouter la légende après un court délai
             (run-with-timer 0.1 nil #'metal-calendrier-ajouter-legende)))
 
@@ -525,28 +630,24 @@ converti en .ics (à côté du PDF) par metal-pdf-ics."
   (when (get-buffer "*Calendrier*")
     (with-current-buffer "*Calendrier*"
       (let ((inhibit-read-only t))
+        (save-excursion
         (goto-char (point-max))
         ;; Vérifier si la légende est déjà présente à la fin du buffer
         (unless (save-excursion
                   (forward-line -2)
                   (looking-at ".*Commandes:"))
-          (insert "\n")
-          (insert "──────────────────────────────────────────────────────────────-----------──────────────\n")
-          (insert " Commandes: ")
-          (insert (propertize "[i]" 'face '(:weight bold)))
-          (insert " Ajouter  ")
-          (insert (propertize "[e]" 'face '(:weight bold)))
-          (insert " Modifier  ")
-          (insert (propertize "[d]" 'face '(:weight bold)))
-          (insert " Supprimer  ")
-          (insert (propertize "[s]" 'face '(:weight bold)))
-          (insert " Sync  ")
-          (insert (propertize "[t]" 'face '(:weight bold)))
-          (insert " TODO  ")
-          (insert (propertize "[g]" 'face '(:weight bold)))
-          (insert " Aller à\n")
-          (insert "──────────────────────────────────────────────────────────────-----------──────────────\n"))
-        (goto-char (point-min))))))
+          (let* ((gras (lambda (s) (propertize s 'face '(:weight bold))))
+                 (ligne (concat " Commandes: "
+                                (funcall gras "[i]") " Ajouter  "
+                                (funcall gras "[e]") " Modifier  "
+                                (funcall gras "[d]") " Supprimer  "
+                                (funcall gras "[s]") " Sync  "
+                                (funcall gras "[t]") " TODO  "
+                                (funcall gras "[g]") " Aller à  "
+                                (funcall gras "[+ - =]") " Taille "))
+                 ;; Filets de la même largeur que la ligne de commandes.
+                 (filet (make-string (string-width ligne) ?─)))
+            (insert "\n" filet "\n" ligne "\n" filet "\n"))))))))
 
 (defun metal-calendrier--fenetre-principale ()
   "Fenêtre où ouvrir le calendrier : jamais Treemacs ni une fenêtre latérale."
@@ -557,6 +658,154 @@ converti en .ics (à côté du PDF) par metal-pdf-ics."
       (or (get-largest-window nil nil t) (selected-window))
     (selected-window)))
 
+;; --- Taille du texte, mémorisée dans metal-prefs.el ---
+;; L'échelle s'applique à tout le tampon : réduire la seule face du contenu
+;; décalerait la grille, que calfw dessine en caractères de largeur normale.
+;; calfw mesure la fenêtre en caractères de taille NORMALE, sans tenir
+;; compte de l'échelle : la grille restait trop petite.  On lui fournit
+;; donc des dimensions divisées par le facteur d'échelle
+;; (`metal-calendrier--dims'), et la grille remplit la fenêtre.
+
+(defvar metal-calendrier-echelle -2
+  "Échelle du texte du calendrier, en pas de `text-scale' (0 = normal).
+Réglée par + / - / = dans *Calendrier* et mémorisée dans metal-prefs.el.")
+
+(defun metal-calendrier--facteur ()
+  "Facteur d'échelle du texte dans le tampon courant (1.0 = normal)."
+  (if (bound-and-true-p text-scale-mode)
+      (expt text-scale-mode-step text-scale-mode-amount)
+    1.0))
+
+(defun metal-calendrier--taille-car (window)
+  "Taille réelle (LARGEUR . HAUTEUR) en pixels d'un caractère dans WINDOW.
+Mesurée sur du texte inséré puis retiré du tampon affiché : la police
+réduite est arrondie au pixel, le facteur théorique de l'échelle ne
+suffit donc pas (la grille débordait de la fenêtre)."
+  (with-selected-window window
+    (let ((inhibit-read-only t)
+          (inhibit-modification-hooks t)
+          (buffer-undo-list t)
+          (modifie (buffer-modified-p))
+          (n 100))
+      (save-excursion
+        (goto-char (point-max))
+        (let ((debut (point)))
+          (insert "\n" (make-string n ?x))
+          (unwind-protect
+              (let ((taille (window-text-pixel-size
+                             window (1+ debut) (point-max)
+                             (* 4 (window-body-width window t)))))
+                (cons (/ (float (car taille)) n) (cdr taille)))
+            (delete-region debut (point-max))
+            (set-buffer-modified-p modifie)))))))
+
+(defvar-local metal-calendrier--correction 0
+  "Colonnes à retrancher à la largeur mesurée, apprises après un rendu
+qui débordait de la fenêtre (voir `metal-calendrier--verifier-largeur').")
+
+(defvar metal-calendrier--en-correction nil
+  "Non nil pendant le nouveau rendu de correction (pas de récursion).")
+
+(defun metal-calendrier--dims (&optional window)
+  "Dimensions (COLONNES . LIGNES) de WINDOW, mesurées à l'échelle du texte."
+  (let* ((window (or window (selected-window)))
+         (correction (buffer-local-value 'metal-calendrier--correction
+                                         (window-buffer window)))
+         (car-px (ignore-errors (metal-calendrier--taille-car window))))
+    (if (and car-px (> (car car-px) 0) (> (cdr car-px) 0))
+        (cons (max 1 (- (floor (/ (window-body-width window t) (car car-px)))
+                        1 correction))
+              (max 1 (floor (/ (window-body-height window t) (cdr car-px)))))
+      ;; Repli : facteur théorique.
+      (with-selected-window window
+        (let ((f (metal-calendrier--facteur)))
+          (cons (max 1 (floor (/ (- (window-body-width) 2) f)))
+                (max 1 (floor (/ (window-body-height) f)))))))))
+
+(defun metal-calendrier--dims-calfw (orig &optional window)
+  "Autour de `calfw-default-window-dims' : tenir compte de l'échelle.
+Seulement pour une fenêtre qui affiche le calendrier ; ailleurs, ORIG."
+  (let ((w (or window (selected-window))))
+    (if (with-current-buffer (window-buffer w)
+          (derived-mode-p 'calfw-calendar-mode))
+        (metal-calendrier--dims w)
+      (funcall orig window))))
+
+(with-eval-after-load 'calfw
+  (advice-add 'calfw-default-window-dims :around
+              #'metal-calendrier--dims-calfw))
+
+(declare-function calfw-cp-get-buffer "calfw")
+
+(defun metal-calendrier--verifier-largeur (component &rest _)
+  "Après un rendu de COMPONENT : si la grille déborde, la redessiner plus étroite.
+La largeur d'une ligne de grille est mesurée en pixels, telle qu'affichée.
+En vue Mois l'arrondi des 7 colonnes cache un léger excès ; en vue Jour,
+une seule colonne occupe toute la largeur et l'excès déborde."
+  (unless metal-calendrier--en-correction
+    (let* ((buf (ignore-errors (calfw-cp-get-buffer component)))
+           (win (and buf (get-buffer-window buf))))
+      (when win
+        (with-selected-window win
+          (save-excursion
+            (goto-char (point-min))
+            ;; Première ligne de cadre horizontale : elle porte toute la
+            ;; largeur.  Le caractère vient du réglage de calfw.
+            (when (re-search-forward
+                   (regexp-quote (string (if (boundp 'calfw-fchar-horizontal-line)
+                                             calfw-fchar-horizontal-line
+                                           ?-)))
+                   nil t)
+              (let* ((deb (line-beginning-position))
+                     (fin (line-end-position))
+                     (corps (window-body-width win t))
+                     ;; Limite en X bien au-delà de la fenêtre : sinon la
+                     ;; mesure s'arrête au bord et ne voit jamais l'excès.
+                     (large (car (window-text-pixel-size
+                                  win deb fin (* 4 corps))))
+                     (n (string-width (buffer-substring-no-properties deb fin))))
+                (when (and (> n 0) (> large corps))
+                  (let* ((px (/ (float large) n))
+                         (cible (1- (floor (/ corps px)))))
+                    (setq metal-calendrier--correction
+                          (+ metal-calendrier--correction (max 1 (- n cible))))
+                    (let ((metal-calendrier--en-correction t))
+                      (calfw-refresh-calendar-buffer nil))))))))))))
+
+(with-eval-after-load 'calfw
+  (advice-add 'calfw--cp-update :after #'metal-calendrier--verifier-largeur))
+
+(defun metal-calendrier--appliquer-echelle ()
+  "Applique `metal-calendrier-echelle' au tampon courant."
+  (text-scale-set metal-calendrier-echelle))
+
+(defun metal-calendrier--changer-echelle (valeur)
+  "Fixe l'échelle à VALEUR, redessine et mémorise."
+  (setq metal-calendrier-echelle (max -6 (min 6 valeur)))
+  (let ((buf (get-buffer "*Calendrier*")))
+    (when buf
+      (with-current-buffer buf
+        (metal-calendrier--appliquer-echelle))
+      (metal-calendrier--ajuster)))
+  (when (fboundp 'metal-prefs-save)
+    (metal-prefs-save))
+  (message "Taille du calendrier : %+d" metal-calendrier-echelle))
+
+(defun metal-calendrier-police-plus ()
+  "Agrandit le texte du calendrier."
+  (interactive)
+  (metal-calendrier--changer-echelle (1+ metal-calendrier-echelle)))
+
+(defun metal-calendrier-police-moins ()
+  "Réduit le texte du calendrier."
+  (interactive)
+  (metal-calendrier--changer-echelle (1- metal-calendrier-echelle)))
+
+(defun metal-calendrier-police-normale ()
+  "Remet le texte du calendrier à la taille normale."
+  (interactive)
+  (metal-calendrier--changer-echelle 0))
+
 (defvar-local metal-calendrier--dims nil
   "Dimensions (LARGEUR . HAUTEUR) du dernier rendu du calendrier.")
 
@@ -566,7 +815,9 @@ converti en .ics (à côté du PDF) par metal-pdf-ics."
          (win (and buf (get-buffer-window buf))))
     (when (and win (fboundp 'calfw-refresh-calendar-buffer))
       (with-selected-window win
-        (let ((dims (cons (window-body-width) (window-body-height))))
+        ;; Dimensions à l'échelle du texte : elles changent après + / -,
+        ;; ce qui force le nouveau rendu.
+        (let ((dims (metal-calendrier--dims)))
           (unless (equal dims metal-calendrier--dims)
             (setq metal-calendrier--dims dims)
             (let ((pt (point)))
@@ -587,16 +838,32 @@ converti en .ics (à côté du PDF) par metal-pdf-ics."
             (add-hook 'window-size-change-functions
                       #'metal-calendrier--taille-changee nil t)))
 
+(defun metal-calendrier--format-regexp (format)
+  "Regexp reconnaissant un titre produit par FORMAT (%s : n'importe quoi)."
+  (concat "\\`"
+          (mapconcat #'regexp-quote (split-string format "%s") ".*")
+          "\\'"))
+
+(defun metal-calendrier--debut-fin-p (s)
+  "Non nil si S est un début ou une fin de période.
+Reconnaît les libellés du calendrier et ceux de metal-pdf-ics."
+  (cl-some (lambda (f)
+             (and (stringp f) (string-match-p "%s" f)
+                  (string-match-p (metal-calendrier--format-regexp f) s)))
+           (list metal-calendrier-format-debut
+                 metal-calendrier-format-fin
+                 (bound-and-true-p metal-pdf-ics-format-debut)
+                 (bound-and-true-p metal-pdf-ics-format-fin))))
+
 (defun metal-calendrier--priorite (texte)
   "Rang d'affichage de TEXTE dans une case (plus petit = plus haut).
-0 : début ou fin de période (« Début — », « Fin — ») et titres en
+0 : début ou fin de période (« …:Début », « …:Fin ») et titres en
     majuscules (congés, fêtes) ; 1 : autre titre commençant par
     « Début » ou « Fin » ; 2 : le reste."
   (let ((s (string-trim (substring-no-properties texte)))
         (case-fold-search nil))
     (cond
-     ((or (string-prefix-p (car (split-string metal-calendrier-format-debut "%s")) s)
-          (string-prefix-p (car (split-string metal-calendrier-format-fin "%s")) s)
+     ((or (metal-calendrier--debut-fin-p s)
           (and (string-match-p "[[:upper:]]\\{3\\}" s)
                (not (string-match-p "[[:lower:]]" s))))
       0)
@@ -634,9 +901,12 @@ Quand une case déborde, les débuts, fins et congés restent visibles."
   ;; Ajouter la légende après un court délai pour s'assurer que le buffer est prêt
   (run-with-timer 0.1 nil #'metal-calendrier-ajouter-legende))
 
-;; Réafficher la légende après chaque rafraîchissement du calendrier
-(advice-add 'calfw-refresh-calendar-buffer :after
-            (lambda (&rest _) (metal-calendrier-ajouter-legende)))
+;; Réafficher la légende après chaque rendu du calendrier : rafraîchissement,
+;; mais aussi changement de vue (Jour, Semaine, Mois) et navigation, qui
+;; redessinent sans passer par `calfw-refresh-calendar-buffer'.
+(with-eval-after-load 'calfw
+  (advice-add 'calfw--cp-update :after
+              (lambda (&rest _) (metal-calendrier-ajouter-legende))))
 
 ;; Raccourcis clavier
 (global-set-key (kbd "C-c c") 'metal-calendrier-ouvrir)         ; Ouvrir le calendrier
@@ -664,7 +934,7 @@ le titre dans la case suivante : on coupe donc sans points de suspension."
 
 
 ;; Plages de dates : au lieu d'un bandeau sur plusieurs jours, calfw
-;; affiche « Début — titre » le premier jour et « Fin — titre » le dernier.
+;; affiche « titre:Début » le premier jour et « titre:Fin » le dernier.
 ;; S'applique à toute plage Org <début>--<fin> du calendrier (importée ou
 ;; saisie à la main) ; calendrier.org n'est pas modifié.
 
@@ -673,12 +943,12 @@ le titre dans la case suivante : on coupe donc sans points de suspension."
   :type 'boolean
   :group 'calendar)
 
-(defcustom metal-calendrier-format-debut "Début — %s"
+(defcustom metal-calendrier-format-debut "%s:Début"
   "Libellé du premier jour d'une plage (%s : le titre)."
   :type 'string
   :group 'calendar)
 
-(defcustom metal-calendrier-format-fin "Fin — %s"
+(defcustom metal-calendrier-format-fin "%s:Fin"
   "Libellé du dernier jour d'une plage (%s : le titre)."
   :type 'string
   :group 'calendar)
