@@ -1867,6 +1867,12 @@ Sans lui, doc-view ne peut pas rasteriser et affiche le source brut."
   "Retourne t si ripgrep (rg) est installé."
   (not (null (executable-find "rg"))))
 
+(defun metal-deps--ffmpeg-present-p ()
+  "Retourne t si FFmpeg est installé avec son lecteur ffplay.
+C'est ffplay que le secrétaire d'assemblée utilise pour faire écouter
+les extraits de voix des intervenants."
+  (not (null (executable-find "ffplay"))))
+
 (defun metal-deps--chemin-epdfinfo ()
   "Retourne le chemin d'un serveur epdfinfo utilisable, ou nil.
 
@@ -3411,6 +3417,71 @@ dans les fichiers de projet."
            (message "ripgrep installé à l'extérieur de MetalEmacs. Désinstallez manuellement.")))))))
 
 ;;; ═══════════════════════════════════════════════════════════════════
+;;; Installateurs - FFmpeg
+;;; ═══════════════════════════════════════════════════════════════════
+
+(defun metal-deps-installer-ffmpeg ()
+  "Installe FFmpeg (avec son lecteur ffplay).
+Sert au secrétaire d'assemblée : écoute des extraits de voix pour
+nommer les intervenants du verbatim."
+  (interactive)
+  (if (metal-deps--ffmpeg-present-p)
+      (message "✓ FFmpeg déjà installé")
+    (metal-deps--journaliser "Installation de FFmpeg")
+    (pcase system-type
+      ('darwin
+       (if (metal-deps--brew-present-p)
+           (let ((buf-name (metal-console-nom "FFmpeg Install")))
+             (message "📦 Installation de FFmpeg via Homebrew (plusieurs minutes)...")
+             ;; Console comint (comme ripgrep) : « brew install » peut poser
+             ;; une question de confirmation.
+             (set-process-sentinel
+              (metal-console-lancer "brew install ffmpeg" "FFmpeg Install")
+              (lambda (proc evenement)
+                (metal-console--sentinelle proc evenement)
+                (when (eq (process-status proc) 'exit)
+                  (if (= (process-exit-status proc) 0)
+                      (message "✅ FFmpeg installé avec succès")
+                    (message "❌ Erreur lors de l'installation de FFmpeg. Voir %s"
+                             buf-name))))))
+         (message "⚠ Homebrew requis. Installez-le d'abord depuis l'Assistant.")))
+      ('windows-nt
+       (if (metal-deps--scoop-present-p)
+           (progn
+             (metal-deps--scoop-ensure-7zip)
+             (message "📦 Installation de FFmpeg via Scoop...")
+             (metal-console-lancer "scoop install ffmpeg" "*FFmpeg Install*"))
+         (message "⚠ Scoop requis. Lancez d'abord M-x metal-deps-installer-scoop")))
+      ('gnu/linux
+       (if (metal-deps--apt-present-p)
+           (metal-console-lancer "sudo apt install ffmpeg -y" "*FFmpeg Install*")
+         (message "Installez ffmpeg avec votre gestionnaire de paquets"))))))
+
+(defun metal-deps-desinstaller-ffmpeg ()
+  "Désinstalle FFmpeg."
+  (interactive)
+  (if (not (metal-deps--ffmpeg-present-p))
+      (message "FFmpeg n'est pas installé")
+    (when (yes-or-no-p "Voulez-vous vraiment désinstaller FFmpeg ? ")
+      (metal-deps--journaliser "Désinstallation de FFmpeg")
+      (pcase system-type
+        ('darwin
+         (if (and (metal-deps--brew-present-p)
+                  (= 0 (call-process "brew" nil nil nil "list" "ffmpeg")))
+             ;; autoremove : retire aussi les nombreuses dépendances
+             ;; installées pour FFmpeg (suppression complète, sans résidus).
+             (metal-console-lancer "brew uninstall ffmpeg && brew autoremove" "*FFmpeg Uninstall*")
+           (message "FFmpeg installé à l'extérieur de MetalEmacs. Désinstallez manuellement.")))
+        ('windows-nt
+         (if (metal-deps--scoop-present-p)
+             (metal-console-lancer "scoop uninstall ffmpeg -p" "*FFmpeg Uninstall*")
+           (message "FFmpeg installé à l'extérieur de Scoop. Désinstallez manuellement.")))
+        ('gnu/linux
+         (if (= 0 (call-process "dpkg" nil nil nil "-s" "ffmpeg"))
+             (metal-console-lancer "sudo apt purge ffmpeg -y && sudo apt autoremove -y" "*FFmpeg Uninstall*")
+           (message "FFmpeg installé à l'extérieur de MetalEmacs. Désinstallez manuellement.")))))))
+
+;;; ═══════════════════════════════════════════════════════════════════
 ;;; Installateurs - MiKTeX (Windows)
 ;;; ═══════════════════════════════════════════════════════════════════
 
@@ -4389,6 +4460,19 @@ le catalogue d'agents et le CLI attendent tous deux `agy'."
      :desinstaller metal-deps-desinstaller-ripgrep
      :categorie logiciels
      :description "Recherche multi-fichiers (C-c g)"
+     :condition (lambda () (or (not (eq system-type 'darwin))
+                               (metal-deps--macos-moderne-p))))
+    ;; FFmpeg : lecteur ffplay pour écouter les extraits de voix des
+    ;; intervenants (secrétaire d'assemblée).  Hors des installations
+    ;; groupées : via Homebrew, il entraîne une quarantaine de dépendances
+    ;; et plusieurs minutes d'installation.
+    (:nom "FFmpeg"
+     :verifier metal-deps--ffmpeg-present-p
+     :installer metal-deps-installer-ffmpeg
+     :desinstaller metal-deps-desinstaller-ffmpeg
+     :categorie logiciels
+     :description "Écoute des voix (secrétaire d'assemblée)"
+     :hors-groupe t
      :condition (lambda () (or (not (eq system-type 'darwin))
                                (metal-deps--macos-moderne-p))))
     

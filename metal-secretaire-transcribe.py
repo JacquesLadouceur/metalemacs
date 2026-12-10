@@ -18,6 +18,7 @@ Usage :
         [--vocabulaire /chemin/lexique.txt] \
         [--contexte  /chemin/contexte.txt] \
         [--langue fr] \
+        [--modele solaria-1|solaria-3] \
         [--max-locuteurs 40] \
         [--titre "Conseil de departement - 2026-06-08"]
 
@@ -52,6 +53,25 @@ GLADIA_BASE = "https://api.gladia.io/v2"
 POLL_INTERVAL = 4.0          # secondes entre deux interrogations
 POLL_TIMEOUT = 60 * 60       # 1 h max d'attente (assemblee longue)
 
+# Modeles Gladia pour l'audio pre-enregistre.  Solaria-3 : plus precis (et
+# moins cher) sur l'audio europeen reel, mais limite a cinq langues, une seule
+# par requete, sans changement de langue en cours d'enregistrement.
+MODELES = ("solaria-1", "solaria-3")
+LANGUES_SOLARIA_3 = ("en", "fr", "de", "es", "it")
+
+# Silence (secondes) au-dela duquel deux segments d'un meme locuteur forment
+# deux tours de parole distincts.
+PAUSE_NOUVEAU_TOUR = 8.0
+
+# Duree maximale (secondes) d'un bloc : un long expose est recoupe en
+# paragraphes horodates, pour retrouver facilement un passage dans l'audio.
+DUREE_MAX_BLOC = 90.0
+
+# Poids du vocabulaire amorce (0-1).  A 0.55, les termes du lexique etaient
+# inseres a tort dans des passages sans rapport (« proposeur », « sur
+# division »...) : on reduit l'amorcage pour qu'il departage sans imposer.
+INTENSITE_VOCABULAIRE = 0.3
+
 
 def journal(msg):
     """Ecrit une ligne de progression sur stderr (capturee par Emacs)."""
@@ -74,20 +94,36 @@ def lire_fichier_optionnel(chemin):
         return f.read().strip()
 
 
+def ouvrir(req, timeout):
+    """urlopen avec erreurs lisibles : le corps de la reponse d'erreur de
+    Gladia (parametre refuse, cle invalide, credits epuises...) est ecrit
+    dans le tampon de progression au lieu d'une trace Python."""
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as rep:
+            return json.loads(rep.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            detail = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            detail = ""
+        code = 2 if e.code in (401, 403) else 3
+        erreur_fatale(code, f"HTTP {e.code} sur {req.full_url} : {detail or e.reason}")
+    except urllib.error.URLError as e:
+        erreur_fatale(3, f"Reseau injoignable ({req.full_url}) : {e.reason}")
+
+
 def http_post_json(url, payload, cle):
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, method="POST")
     req.add_header("Content-Type", "application/json")
     req.add_header("x-gladia-key", cle)
-    with urllib.request.urlopen(req, timeout=120) as rep:
-        return json.loads(rep.read().decode("utf-8"))
+    return ouvrir(req, 120)
 
 
 def http_get_json(url, cle):
     req = urllib.request.Request(url, method="GET")
     req.add_header("x-gladia-key", cle)
-    with urllib.request.urlopen(req, timeout=120) as rep:
-        return json.loads(rep.read().decode("utf-8"))
+    return ouvrir(req, 120)
 
 
 def televerser_audio(chemin_audio, cle):
@@ -114,8 +150,7 @@ def televerser_audio(chemin_audio, cle):
     req = urllib.request.Request(f"{GLADIA_BASE}/upload", data=bytes(corps), method="POST")
     req.add_header("Content-Type", f"multipart/form-data; boundary={frontiere}")
     req.add_header("x-gladia-key", cle)
-    with urllib.request.urlopen(req, timeout=600) as rep:
-        donnees = json.loads(rep.read().decode("utf-8"))
+    donnees = ouvrir(req, 600)
     audio_url = donnees.get("audio_url")
     if not audio_url:
         erreur_fatale(4, f"Reponse d'upload inattendue : {donnees}")
@@ -125,10 +160,17 @@ def televerser_audio(chemin_audio, cle):
 
 def lancer_transcription(audio_url, args, vocabulaire, contexte, cle):
     """POST de transcription, renvoie le result_url a interroger."""
+    # Schema actuel de POST /v2/pre-recorded : la langue passe par
+    # language_config (les anciens champs language / detect_language ne
+    # figurent plus dans la reference de l'API).  Une seule langue = langue
+    # fixee, sans detection ni changement de langue.
     payload = {
         "audio_url": audio_url,
-        "language": args.langue,
-        "detect_language": False,
+        "model": args.modele,
+        "language_config": {
+            "languages": [args.langue],
+            "code_switching": False,
+        },
         "diarization": True,
         "diarization_config": {
             "min_speakers": 2,
@@ -138,10 +180,10 @@ def lancer_transcription(audio_url, args, vocabulaire, contexte, cle):
     }
 
     if contexte:
-        # Le context_prompt oriente le decodage sans imposer de mots precis :
-        # ideal pour le sujet de la seance et le registre (assemblee
-        # departementale universitaire).
-        payload["context_prompt"] = contexte[:2000]
+        # L'ancien champ context_prompt n'existe plus dans l'API v2 actuelle :
+        # on ne l'envoie pas (un champ inconnu risquerait un refus).  Les
+        # termes de l'ordre du jour restent amorces par le vocabulaire.
+        journal("Contexte de seance non transmis (champ retire de l'API).")
 
     if vocabulaire:
         termes = [t.strip() for t in vocabulaire.splitlines() if t.strip()]
@@ -151,12 +193,12 @@ def lancer_transcription(audio_url, args, vocabulaire, contexte, cle):
             payload["custom_vocabulary"] = True
             payload["custom_vocabulary_config"] = {
                 "vocabulary": [{"value": t} for t in termes],
-                "default_intensity": 0.55,
+                "default_intensity": INTENSITE_VOCABULAIRE,
             }
             journal(f"Vocabulaire amorce : {len(termes)} termes.")
 
-    journal("Envoi de la demande de transcription a Gladia...")
-    rep = http_post_json(f"{GLADIA_BASE}/transcription", payload, cle)
+    journal(f"Envoi de la demande de transcription a Gladia (modele {args.modele})...")
+    rep = http_post_json(f"{GLADIA_BASE}/pre-recorded", payload, cle)
     result_url = rep.get("result_url")
     ident = rep.get("id", "?")
     if not result_url:
@@ -237,6 +279,10 @@ def construire_verbatim_org(resultat, args):
         lignes.append(texte_plein if texte_plein else "(aucun contenu transcrit)")
         return "\n".join(lignes) + "\n", 0, duree
 
+    # Gladia decoupe en segments tres courts (souvent quelques mots) : on
+    # regroupe les segments consecutifs d'un meme locuteur en un seul tour de
+    # parole, sauf apres un silence de plus de PAUSE_NOUVEAU_TOUR secondes.
+    tours = []   # chaque tour : [etiquette, debut, fin, [textes]]
     for u in utterances:
         brut = u.get("speaker")
         cle_loc = str(brut) if brut is not None else "?"
@@ -244,10 +290,26 @@ def construire_verbatim_org(resultat, args):
             compteur += 1
             correspondance[cle_loc] = f"Intervenant {compteur}"
         etiquette = correspondance[cle_loc]
-        debut = fmt_horodatage(u.get("start"))
         texte = (u.get("text") or "").strip()
-        lignes.append(f"** [{debut}] {etiquette}")
-        lignes.append(texte)
+        if not texte:
+            continue
+        debut, fin = u.get("start"), u.get("end")
+        precedent = tours[-1] if tours else None
+        if (precedent is not None
+                and precedent[0] == etiquette
+                and (debut is None or precedent[2] is None
+                     or debut - precedent[2] <= PAUSE_NOUVEAU_TOUR)
+                and (debut is None or precedent[1] is None
+                     or debut - precedent[1] < DUREE_MAX_BLOC)):
+            precedent[3].append(texte)
+            if fin is not None:
+                precedent[2] = fin
+        else:
+            tours.append([etiquette, debut, fin, [texte]])
+
+    for etiquette, debut, _fin, textes in tours:
+        lignes.append(f"** [{fmt_horodatage(debut)}] {etiquette}")
+        lignes.append(" ".join(textes))
         lignes.append("")
 
     return "\n".join(lignes) + "\n", compteur, duree
@@ -260,6 +322,8 @@ def main():
     ap.add_argument("--vocabulaire", default=None)
     ap.add_argument("--contexte", default=None)
     ap.add_argument("--langue", default="fr")
+    ap.add_argument("--modele", default="solaria-3", choices=MODELES,
+                    help="Modele Gladia (defaut : solaria-3).")
     ap.add_argument("--max-locuteurs", type=int, default=40)
     ap.add_argument("--titre", default=None)
     ap.add_argument("--fragment", action="store_true",
@@ -272,6 +336,10 @@ def main():
         erreur_fatale(2, "Variable d'environnement GLADIA_API_KEY absente.")
     if not os.path.isfile(args.audio):
         erreur_fatale(2, f"Fichier audio introuvable : {args.audio}")
+    if args.modele == "solaria-3" and args.langue not in LANGUES_SOLARIA_3:
+        erreur_fatale(2, f"Solaria-3 ne prend pas la langue « {args.langue} » "
+                         f"(seulement {', '.join(LANGUES_SOLARIA_3)}) : "
+                         "choisissez solaria-1.")
 
     vocabulaire = lire_fichier_optionnel(args.vocabulaire)
     contexte = lire_fichier_optionnel(args.contexte)

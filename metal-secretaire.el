@@ -18,6 +18,10 @@
 ;; seance et s'organise ainsi :
 ;;
 ;;     #+TITLE: Assemblee departementale — 8 juin 2026
+;;     #+DATE: 2026-06-08 13:00
+;;     #+PRESENTS: Prenom Nom, Prenom Nom, ...   (liste des presences du PV)
+;;     #+ABSENTS: Prenom Nom, ...                (absent.e.s/excuse.e.s)
+;;     #+SECRETAIRE: Prenom Nom                  (signature du PV)
 ;;     #+LEXIQUE: Universite Laval, LNG-3108, ...
 ;;     * Ordre du jour
 ;;     ** 1. Adoption de l'ordre du jour
@@ -45,18 +49,24 @@
 ;; BARRE D'OUTILS
 ;; --------------
 ;; Pas de mode derive ni de header-line propre : le .sec reste en `org-mode'.
-;; La barre Org (cf. `metal-org.el') greffe, pour les .sec uniquement, le
-;; segment Secretaire via `metal-toolbar-build' :secretaire t.  Le bouton 🗒️
-;; bascule `metal-secretaire-active' : barre Org normale <-> barre secretaire
-;; (qui remplace alors les boutons Org, comme le fait l'agent 🤖).  On garde
-;; ainsi les outils Org pour l'edition manuelle.
+;; Dans un .sec, le bouton Agent 👤 de la barre Org deplie la barre de
+;; l'agent, qui commence alors par le menu « Secrétaire ▼ » de la seance,
+;; via `metal-agent-segments-par-document'.  Un second clic sur 👤 revient
+;; aux boutons Org pour l'edition manuelle.
 ;;
 ;; CLE API
 ;; -------
 ;; Jamais dans le code : variable d'environnement GLADIA_API_KEY, ou
 ;; auth-source (machine api.gladia.io).  La commande
-;; `metal-secretaire-configurer-cle' ecrit la cle dans ~/.zshrc et l'active
-;; immediatement dans la session courante.
+;; `metal-secretaire-configurer-cle' ecrit la cle dans ~/.authinfo
+;; (permissions 600) et l'active immediatement dans la session courante.
+;;
+;; MODELE GLADIA
+;; -------------
+;; M-x metal-secretaire-choisir-modele regle `metal-secretaire-modele' :
+;; solaria-3 (defaut ; plus
+;; precis et moins cher, mais seulement en/fr/de/es/it, une langue par
+;; requete) ou solaria-1 (100+ langues, changement de langue possible).
 
 ;;; Code:
 
@@ -64,6 +74,20 @@
 (eval-when-compile (require 'cl-lib))
 ;; metal-toolbar fournit les primitives de barre ; chargement souple.
 (require 'metal-toolbar nil t)
+
+;; metal-agent est charge a la demande (bouton 📋).  Ces variables y sont
+;; definies par defcustom/defvar : on les declare speciales ici pour que
+;; les `let' qui les lient soient dynamiques, meme avant le chargement.
+(defvar metal-agent-provider)
+(defvar metal-agent-timeout)
+(defvar metal-agent--process-courant)
+(defvar metal-agent--source-buffer)
+(declare-function metal-agent--run-codex "metal-agent"
+                  (prompt title callback &optional texte-progression))
+(declare-function metal-agent-disponible-p "metal-agent" ())
+(declare-function metal-agent--current-label "metal-agent" ())
+(declare-function metal-agent--current-buffer-name "metal-agent" ())
+(declare-function metal-agent--current-prompt-via-stdin-p "metal-agent" ())
 
 ;;;; ------------------------------------------------------------------
 ;;;; Groupe de personnalisation
@@ -87,27 +111,33 @@ forcer un interpreteur precis."
 (defun metal-secretaire--python ()
   "Renvoie le chemin de l'interpreteur Python a utiliser.
 Priorite : `metal-secretaire-python' s'il est defini ; sinon le Python de
-l'installation Conda (`conda-env-home-directory' + bin/python3|python) ;
-sinon `executable-find' ; sinon \"python3\".  Emacs lance depuis le Dock
+l'installation Conda (`conda-env-home-directory' + bin/python3|python sous
+macOS/Linux, python.exe a la racine sous Windows) ; sinon `executable-find' ;
+sinon \"python3\" (\"python\" sous Windows).  Emacs lance depuis le Dock
 n'heritant pas du PATH du shell, on s'appuie sur la detection Conda du
 module python plutot que sur le seul PATH."
-  (or
-   ;; 1. Valeur explicite de l'utilisateur.
-   (and metal-secretaire-python
-        (file-exists-p metal-secretaire-python)
-        metal-secretaire-python)
-   ;; 2. Python de l'installation Conda detectee par metal-python.
-   (and (boundp 'conda-env-home-directory)
-        conda-env-home-directory
-        (let* ((base conda-env-home-directory)
-               (p3 (expand-file-name "bin/python3" base))
-               (p  (expand-file-name "bin/python" base)))
-          (cond ((file-executable-p p3) p3)
-                ((file-executable-p p) p))))
-   ;; 3. PATH d'Emacs.
-   (executable-find "python3")
-   ;; 4. Dernier recours.
-   "python3"))
+  (let ((windows (eq system-type 'windows-nt)))
+    (or
+     ;; 1. Valeur explicite de l'utilisateur.
+     (and metal-secretaire-python
+          (file-exists-p metal-secretaire-python)
+          metal-secretaire-python)
+     ;; 2. Python de l'installation Conda detectee par metal-python.
+     (and (boundp 'conda-env-home-directory)
+          conda-env-home-directory
+          (seq-find #'file-executable-p
+                    (mapcar (lambda (rel)
+                              (expand-file-name rel conda-env-home-directory))
+                            (if windows
+                                '("python.exe")
+                              '("bin/python3" "bin/python")))))
+     ;; 3. PATH d'Emacs.  Sous Windows, « python3 » est souvent le faux
+     ;; Python du Microsoft Store : on cherche d'abord « python ».
+     (if windows
+         (executable-find "python")
+       (executable-find "python3"))
+     ;; 4. Dernier recours.
+     (if windows "python" "python3"))))
 
 (defcustom metal-secretaire-worker
   (expand-file-name "metal-secretaire-transcribe.py"
@@ -121,16 +151,52 @@ module python plutot que sur le seul PATH."
   :type 'string
   :group 'metal-secretaire)
 
+(defcustom metal-secretaire-modele "solaria-3"
+  "Modele Gladia utilise pour la transcription.
+\"solaria-3\" : le plus precis sur l'audio europeen reel et le moins cher,
+mais limite a l'anglais, au francais, a l'allemand, a l'espagnol et a
+l'italien, une seule langue par requete (`metal-secretaire-langue').
+\"solaria-1\" : plus de 100 langues ; a choisir si l'assemblee change de
+langue en cours de seance ou pour une langue hors de cette liste."
+  :type '(choice (const :tag "Solaria-3 (precision, 5 langues)" "solaria-3")
+                 (const :tag "Solaria-1 (100+ langues)" "solaria-1"))
+  :group 'metal-secretaire)
+
+;;;###autoload
+(defun metal-secretaire-choisir-modele (modele)
+  "Choisit le MODELE Gladia de transcription.
+Le choix est conserve d'une session a l'autre."
+  (interactive
+   (list (completing-read
+          (format "Modèle Gladia (actuel : %s) : " metal-secretaire-modele)
+          '("solaria-3" "solaria-1") nil t nil nil metal-secretaire-modele)))
+  (customize-save-variable 'metal-secretaire-modele modele)
+  (message "Modèle de transcription : %s" modele))
+
 (defcustom metal-secretaire-max-locuteurs 40
   "Borne superieure du nombre de locuteurs pour la diarisation."
   :type 'integer
   :group 'metal-secretaire)
 
-(defcustom metal-secretaire-agent-pv "claude"
-  "Agent IA utilise pour la redaction du PV synthetique.
-Valeurs reconnues : \"claude\", \"gemini\", \"codex\".  La generation
-delegue a `metal-agent' si ce module est charge."
-  :type '(choice (const "claude") (const "gemini") (const "codex"))
+(defcustom metal-secretaire-agent-pv nil
+  "Agent IA utilise pour la redaction du PV (bouton 📋).
+nil (defaut) : l'agent actif de MetalEmacs (`metal-agent-provider', choisi
+dans l'Assistant).  Sinon, l'identifiant d'un agent installe : `claude',
+`codex' (ChatGPT) ou `agy' (Antigravity).  La requete passe par le
+moteur de `metal-agent' (`metal-agent--run-codex'), donc par la meme
+configuration que les autres agents, sous macOS comme sous Windows."
+  :type '(choice (const :tag "Agent actif de MetalEmacs" nil)
+                 (const :tag "Claude" claude)
+                 (const :tag "ChatGPT (codex)" codex)
+                 (const :tag "Antigravity (agy)" agy)
+                 (symbol :tag "Autre identifiant"))
+  :group 'metal-secretaire)
+
+(defcustom metal-secretaire-delai-pv 1200
+  "Delai maximal (secondes) accorde a l'agent pour rediger le PV.
+Un verbatim d'assemblee est long : on depasse le delai ordinaire de
+`metal-agent-timeout'."
+  :type 'integer
   :group 'metal-secretaire)
 
 (defcustom metal-secretaire-extensions-audio
@@ -149,6 +215,12 @@ delegue a `metal-agent' si ce module est charge."
   :type 'string
   :group 'metal-secretaire)
 
+(defcustom metal-secretaire-lieu "Québec"
+  "Lieu inscrit sous la signature du procès-verbal (« Québec, le … »).
+Remplace par le mot-cle #+LIEU: du .sec s'il est present."
+  :type 'string
+  :group 'metal-secretaire)
+
 (defcustom metal-secretaire-titre-verbatim "Verbatim"
   "Intitule de la section (niveau 1) du verbatim insere."
   :type 'string
@@ -164,8 +236,9 @@ delegue a `metal-agent' si ce module est charge."
 ;;;; ------------------------------------------------------------------
 
 (defvar-local metal-secretaire-active nil
-  "Quand non nil, la barre secretaire remplace les boutons Org du buffer.
-Buffer-local, sur le modele de `metal-agent-active'.")
+  "Obsolete : toujours nil.  La barre du secretaire s'ouvre desormais par
+le bouton Agent (`metal-agent-active') ; la variable reste definie pour
+les appels `metal-toolbar-build' :secretaire t qui la consultent.")
 
 (defvar metal-secretaire--process-courant nil
   "Processus de transcription en cours, ou nil.")
@@ -178,6 +251,9 @@ Buffer-local, sur le modele de `metal-agent-active'.")
 
 (defvar metal-secretaire--derniere-duree nil
   "Duree (secondes) du dernier traitement termine, pour affichage persistant.")
+
+(defvar metal-secretaire--audio-courant nil
+  "Fichier audio de la transcription en cours.")
 
 (defvar metal-secretaire--buffer-cible nil
   "Buffer .sec destinataire de la transcription en cours.")
@@ -314,11 +390,12 @@ installe et fonctionnel."
 
 (defun metal-secretaire--extraire-lexique ()
   "Extrait la liste dedupliquee des termes de lexique du buffer courant.
-Lit #+LEXIQUE: (global) et toutes les proprietes :LEXIQUE:."
+Lit #+LEXIQUE: (global), #+PRESENTS: (noms des membres presents, que
+Gladia reconnait mieux une fois amorces) et les proprietes :LEXIQUE:."
   (let ((termes '()))
     (save-excursion
       (goto-char (point-min))
-      (while (re-search-forward "^[ \t]*#\\+LEXIQUE:[ \t]*\\(.*\\)$" nil t)
+      (while (re-search-forward "^[ \t]*#\\+\\(?:LEXIQUE\\|PRESENTS\\):[ \t]*\\(.*\\)$" nil t)
         (dolist (terme (split-string (match-string 1) "[,;]" t "[ \t]+"))
           (push terme termes))))
     (save-excursion
@@ -343,6 +420,57 @@ Lit #+LEXIQUE: (global) et toutes les proprietes :LEXIQUE:."
           (string-trim (match-string 1))))
       (and buffer-file-name (file-name-base buffer-file-name))
       "Seance sans titre"))
+
+(defun metal-secretaire--mot-cle (nom)
+  "Valeur du mot-cle #+NOM: du buffer courant, ou nil si absent ou vide."
+  (save-excursion
+    (goto-char (point-min))
+    (let ((case-fold-search t))
+      (when (re-search-forward
+             (format "^[ \t]*#\\+%s:[ \t]*\\(.*?\\)[ \t]*$" (regexp-quote nom))
+             nil t)
+        (let ((v (match-string-no-properties 1)))
+          (unless (string-empty-p v) v))))))
+
+(defun metal-secretaire--liste-mot-cle (nom)
+  "Liste des noms du mot-cle #+NOM: (separes par des virgules), ou nil."
+  (let ((v (metal-secretaire--mot-cle nom)))
+    (and v (split-string v "[,;]" t "[ \t]+"))))
+
+(defconst metal-secretaire--mois
+  ["janvier" "février" "mars" "avril" "mai" "juin" "juillet" "août"
+   "septembre" "octobre" "novembre" "décembre"])
+
+(defun metal-secretaire--date-longue ()
+  "Date de la seance en toutes lettres (« 1er mai 2026 »), ou nil.
+Lue dans #+DATE: au format AAAA-MM-JJ."
+  (let ((d (metal-secretaire--mot-cle "DATE")))
+    (when (and d (string-match "\\`\\([0-9]\\{4\\}\\)-\\([0-9]\\{2\\}\\)-\\([0-9]\\{2\\}\\)" d))
+      (let ((an (match-string 1 d))
+            (mois (string-to-number (match-string 2 d)))
+            (jour (string-to-number (match-string 3 d))))
+        (when (<= 1 mois 12)
+          (format "%s %s %s"
+                  (if (= jour 1) "1er" (number-to-string jour))
+                  (aref metal-secretaire--mois (1- mois))
+                  an))))))
+
+(defun metal-secretaire--entete-pv ()
+  "Liste des presences placee en tete du PV, d'apres #+PRESENTS: et #+ABSENTS:."
+  (let ((presents (metal-secretaire--liste-mot-cle "PRESENTS"))
+        (absents (metal-secretaire--liste-mot-cle "ABSENTS")))
+    (concat "Étaient présent.e.s :\n"
+            (if presents (string-join presents ", ") "[à préciser]")
+            "\n\nÉtaient absent.e.s/excusé.e.s :\n"
+            (if absents (string-join absents ", ") "[à préciser]")
+            "\n\n")))
+
+(defun metal-secretaire--signature-pv ()
+  "Signature placee a la fin du PV, d'apres #+SECRETAIRE:, #+LIEU: et #+DATE:."
+  (format "\n%s, secrétaire de séance\n%s, le %s\n"
+          (or (metal-secretaire--mot-cle "SECRETAIRE") "[nom à préciser]")
+          (or (metal-secretaire--mot-cle "LIEU") metal-secretaire-lieu)
+          (or (metal-secretaire--date-longue) "[date à préciser]")))
 
 (defun metal-secretaire--region-section (titre)
   "Renvoie (DEBUT . FIN) de la section de niveau 1 intitulee TITRE, ou nil.
@@ -392,28 +520,177 @@ titre de niveau 1 (ou `point-max')."
      " ")))
 
 ;;;; ------------------------------------------------------------------
+;;;; Creation du .sec a partir de l'ordre du jour (PDF ou Word)
+;;;; ------------------------------------------------------------------
+;;
+;; L'ordre du jour est lu par un petit script Python sans dependance
+;; obligatoire (metal-secretaire-odj.py) : Word .docx lu directement, PDF
+;; par pdftotext (poppler) ou, a defaut, pypdf/pdfminer.  Le .sec porte le
+;; nom de l'ordre du jour et se cree dans le meme dossier.
+
+(defcustom metal-secretaire-lecteur-odj
+  (expand-file-name "metal-secretaire-odj.py"
+                    (file-name-directory (or load-file-name buffer-file-name "")))
+  "Chemin du script qui lit un ordre du jour PDF ou Word."
+  :type 'file
+  :group 'metal-secretaire)
+
+(declare-function treemacs-get-local-window "treemacs")
+(declare-function treemacs-node-at-point "treemacs")
+(declare-function treemacs--nearest-path "treemacs")
+
+(defun metal-secretaire--odj-p (fichier)
+  "Non nil si FICHIER est un ordre du jour lisible (PDF ou .docx)."
+  (and fichier (string-match-p "\\.\\(pdf\\|docx\\)\\'" (downcase fichier))))
+
+(defun metal-secretaire--fichier-treemacs ()
+  "Fichier selectionne dans l'explorateur (Treemacs), ou nil."
+  (when-let* (((fboundp 'treemacs-get-local-window))
+              (win (treemacs-get-local-window)))
+    (with-selected-window win
+      (when-let* ((node (ignore-errors (treemacs-node-at-point)))
+                  (chemin (ignore-errors (treemacs--nearest-path node))))
+        (and (file-regular-p chemin) chemin)))))
+
+;; Variables de json.el, liees dynamiquement dans le repli ci-dessous.
+(defvar json-object-type)
+(defvar json-array-type)
+(defvar json-key-type)
+(declare-function json-read-from-string "json" (string))
+
+(defun metal-secretaire--lire-odj (fichier)
+  "Lire l'ordre du jour FICHIER ; renvoie une alist (titre, date, points…)."
+  (unless (file-readable-p metal-secretaire-lecteur-odj)
+    (user-error "Script introuvable : %s" metal-secretaire-lecteur-odj))
+  (let ((erreurs (make-temp-file "metal-secretaire-odj-"))
+        (process-environment (append '("PYTHONIOENCODING=utf-8" "PYTHONUTF8=1")
+                                     process-environment))
+        (coding-system-for-read 'utf-8))
+    (unwind-protect
+        (with-temp-buffer
+          (let ((code (call-process (metal-secretaire--python) nil
+                                    (list t erreurs) nil
+                                    metal-secretaire-lecteur-odj
+                                    (expand-file-name fichier))))
+            (unless (eq code 0)
+              (user-error "Lecture de l'ordre du jour impossible : %s"
+                          (string-trim
+                           (with-temp-buffer
+                             (insert-file-contents erreurs)
+                             (buffer-string)))))
+            ;; json.el en repli : Emacs 29 sans libjansson n'a pas
+            ;; `json-parse-string' fonctionnel.
+            (if (and (fboundp 'json-available-p) (json-available-p))
+                (json-parse-string (buffer-string)
+                                   :object-type 'alist :array-type 'list
+                                   :null-object nil)
+              (require 'json)
+              (let ((json-object-type 'alist)
+                    (json-array-type 'list)
+                    (json-key-type 'symbol))
+                (json-read-from-string (buffer-string))))))
+      (ignore-errors (delete-file erreurs)))))
+
+;;;###autoload
+(defun metal-secretaire-creer-depuis-odj (fichier)
+  "Créer le .sec de la séance à partir de l'ordre du jour FICHIER (PDF ou Word).
+FICHIER est par defaut celui qui est selectionne dans l'explorateur.  Le
+.sec prend le nom de l'ordre du jour et se cree dans le meme dossier,
+avec le titre, la date, l'heure, l'ordre du jour et un lexique (sigles,
+noms des points, signataire).  Restent a remplir : #+PRESENTS,
+#+ABSENTS et #+SECRETAIRE."
+  (interactive
+   (let ((sel (metal-secretaire--fichier-treemacs)))
+     (list (if (metal-secretaire--odj-p sel)
+               sel
+             (read-file-name "Ordre du jour (PDF ou Word) : " nil nil t nil
+                             (lambda (f) (or (file-directory-p f)
+                                             (metal-secretaire--odj-p f))))))))
+  (unless (metal-secretaire--odj-p fichier)
+    (user-error "Choisissez un ordre du jour en PDF ou en Word (.docx)"))
+  (let* ((sec (concat (file-name-sans-extension (expand-file-name fichier))
+                      ".sec")))
+    (if (and (file-exists-p sec)
+             (not (y-or-n-p (format "%s existe déjà. Le recréer (son contenu sera perdu) ? "
+                                    (file-name-nondirectory sec)))))
+        (find-file sec)
+      (let* ((odj (metal-secretaire--lire-odj fichier))
+             (val (lambda (cle) (alist-get cle odj)))
+             (points (funcall val 'points))
+             (lexique (delete-dups
+                       (append (funcall val 'sigles)
+                               (funcall val 'noms)
+                               (let ((s (funcall val 'signataire)))
+                                 (and s (list s)))))))
+        (unless points
+          (user-error "Aucun point numéroté trouvé dans %s"
+                      (file-name-nondirectory fichier)))
+        (with-temp-file sec
+          (set-buffer-file-coding-system 'utf-8)
+          (insert (format "#+TITLE: %s\n"
+                          (or (funcall val 'titre) (file-name-base fichier)))
+                  (format "#+DATE: %s\n"
+                          (string-join (delq nil (list (funcall val 'date)
+                                                       (funcall val 'heure)))
+                                       " "))
+                  "#+PRESENTS:\n#+ABSENTS:\n#+SECRETAIRE:\n"
+                  (format "#+LEXIQUE: %s\n" (string-join lexique ", "))
+                  "\n* " metal-secretaire-titre-ordre-du-jour "\n"
+                  (mapconcat #'identity points "\n") "\n"))
+        (find-file sec)
+        (goto-char (point-min))
+        (when (re-search-forward "^#\\+PRESENTS:" nil t)
+          (end-of-line))
+        (message "%s créé : %d points.  Complétez #+PRESENTS, #+ABSENTS et #+SECRETAIRE."
+                 (file-name-nondirectory sec) (length points))))))
+
+;;;; ------------------------------------------------------------------
 ;;;; Detection du fichier audio dans le dossier du .sec
 ;;;; ------------------------------------------------------------------
 
 (defun metal-secretaire--trouver-audio ()
-  "Cherche un fichier audio dans le dossier du .sec courant.
-Priorite : meme nom de base que le .sec ; sinon, s'il n'y en a qu'un, ce
-fichier ; sinon le plus recent.  Renvoie le chemin, ou nil si aucun."
+  "Choisit le fichier audio de la seance dans le dossier du .sec courant.
+Un seul fichier audio : il est pris d'office.  Plusieurs : on demande
+lequel, du plus recent au plus ancien, celui qui porte le nom du .sec
+(sinon le plus recent) etant propose par defaut.  Renvoie le chemin, ou
+nil s'il n'y en a aucun."
   (let* ((dossier (file-name-directory buffer-file-name))
          (base (file-name-base buffer-file-name))
          (regexp (concat "\\." (regexp-opt metal-secretaire-extensions-audio)
                          "\\'"))
-         (candidats (directory-files dossier t regexp t)))
+         (date (lambda (f) (file-attribute-modification-time
+                            (file-attributes f))))
+         (candidats (sort (directory-files dossier t regexp t)
+                          (lambda (a b)
+                            (time-less-p (funcall date b) (funcall date a))))))
     (cond
      ((null candidats) nil)
-     ((seq-find (lambda (f) (string= (file-name-base f) base)) candidats))
-     ((= (length candidats) 1) (car candidats))
-     (t (car (sort candidats
-                   (lambda (a b)
-                     (time-less-p (file-attribute-modification-time
-                                   (file-attributes b))
-                                  (file-attribute-modification-time
-                                   (file-attributes a))))))))))
+     ((null (cdr candidats)) (car candidats))
+     (t
+      (let* ((choix (mapcar
+                     (lambda (f)
+                       (cons (format "%s   (%s)"
+                                     (file-name-nondirectory f)
+                                     (format-time-string "%Y-%m-%d %H:%M"
+                                                         (funcall date f)))
+                             f))
+                     candidats))
+             (defaut (car (or (seq-find (lambda (c) (string= (file-name-base (cdr c))
+                                                              base))
+                                        choix)
+                              (car choix))))
+             ;; Garder l'ordre chronologique dans la liste de complétion.
+             (table (lambda (chaine pred action)
+                      (if (eq action 'metadata)
+                          '(metadata (display-sort-function . identity)
+                                     (cycle-sort-function . identity))
+                        (complete-with-action action (mapcar #'car choix)
+                                              chaine pred))))
+             (lu (completing-read
+                  (format "Fichier audio à transcrire (défaut %s) : "
+                          (car (split-string defaut "   ")))
+                  table nil t nil nil defaut)))
+        (cdr (assoc lu choix)))))))
 
 ;;;; ------------------------------------------------------------------
 ;;;; Enregistrement : ouverture d'une app native d'enregistrement
@@ -428,7 +705,7 @@ fichier ; sinon le plus recent.  Renvoie le chemin, ou nil si aucun."
 ;; permission micro : QuickTime Player (defaut) ou Dictaphone sur macOS.
 ;; L'utilisateur enregistre la seance, puis depose le fichier audio dans le
 ;; dossier du .sec (au nom de base du .sec, de preference) ; la transcription
-;; 📝 le detectera automatiquement.
+;; la transcription le detectera automatiquement.
 
 (defcustom metal-secretaire-app-enregistrement
   (cond
@@ -522,10 +799,10 @@ tampon d'aide pour que l'utilisateur retienne le chemin attendu."
         (insert "    " cible "\n\n")
         (insert "N'importe quel nom dans ce dossier convient aussi :\n")
         (insert "    " (file-name-directory cible) "\n\n")
-        (insert "Puis cliquez 📝 (ou C-c é t) pour transcrire.\n")
+        (insert "Puis : Secrétaire ▼ → Transcrire l'audio.\n")
         (goto-char (point-min))))
     (display-buffer buf)
-    (message "%s  Déposez l'audio dans le dossier du .sec, puis 📝." message-prefixe)))
+    (message "%s  Déposez l'audio dans le dossier du .sec, puis Secrétaire ▼ → Transcrire." message-prefixe)))
 
 ;;;; ------------------------------------------------------------------
 ;;;; Transcription asynchrone (worker Gladia) -> section Verbatim
@@ -593,18 +870,20 @@ L'audio est cherche dans le dossier du fichier .sec courant."
                         "--sortie" sortie
                         "--fragment"
                         "--langue" metal-secretaire-langue
+                        "--modele" metal-secretaire-modele
                         "--max-locuteurs"
                         (number-to-string metal-secretaire-max-locuteurs)
                         "--titre" titre)
                   (when f-vocab (list "--vocabulaire" f-vocab))
                   (when f-ctx (list "--contexte" f-ctx)))))
       (setq metal-secretaire--buffer-cible (current-buffer))
+      (setq metal-secretaire--audio-courant audio)
       (with-current-buffer tampon
         (let ((inhibit-read-only t))
           (erase-buffer)
           (insert (format "Transcription de « %s »\nAudio : %s\n" titre audio))
-          (insert (format "Lexique amorce : %d termes\nSortie : %s\n\n"
-                          (length lexique) sortie))))
+          (insert (format "Modele : %s\nLexique amorce : %d termes\nSortie : %s\n\n"
+                          metal-secretaire-modele (length lexique) sortie))))
       (display-buffer tampon)
       (setq metal-secretaire--interruption-volontaire nil
             metal-secretaire--debut-traitement (float-time))
@@ -659,6 +938,19 @@ Si une section TITRE existe deja, son corps est remplace."
       (insert (format "* %s\n%s" titre contenu))
       (unless (string-suffix-p "\n" contenu) (insert "\n")))))
 
+(defun metal-secretaire--definir-mot-cle (nom valeur)
+  "Donner VALEUR au mot-cle #+NOM: du buffer courant (ajoute s'il manque)."
+  (save-excursion
+    (goto-char (point-min))
+    (let ((case-fold-search t))
+      (if (re-search-forward (format "^[ \t]*#\\+%s:.*$" (regexp-quote nom)) nil t)
+          (replace-match (format "#+%s: %s" nom valeur) t t)
+        ;; Apres la derniere ligne #+ de l'en-tete.
+        (goto-char (point-min))
+        (while (looking-at "^[ \t]*#\\+")
+          (forward-line 1))
+        (insert (format "#+%s: %s\n" nom valeur))))))
+
 (defun metal-secretaire--inserer-verbatim (fichier)
   "Insere le contenu de FICHIER comme section Verbatim du buffer cible."
   (when (and metal-secretaire--buffer-cible
@@ -670,6 +962,11 @@ Si une section TITRE existe deja, son corps est remplace."
       (with-current-buffer metal-secretaire--buffer-cible
         (metal-secretaire--inserer-section-fin
          metal-secretaire-titre-verbatim contenu)
+        ;; Retenir l'audio transcrit : l'ecoute des intervenants s'en sert.
+        (when metal-secretaire--audio-courant
+          (metal-secretaire--definir-mot-cle
+           "AUDIO" (file-relative-name metal-secretaire--audio-courant
+                                       (file-name-directory buffer-file-name))))
         (when buffer-file-name (save-buffer)))
       (pop-to-buffer metal-secretaire--buffer-cible))))
 
@@ -688,62 +985,178 @@ Si une section TITRE existe deja, son corps est remplace."
 ;;;; Redaction du PV -> insertion APRES la section ordre du jour
 ;;;; ------------------------------------------------------------------
 
-(defun metal-secretaire--prompt-pv (titre odj-texte verbatim-texte)
-  "Construit le prompt de redaction du PV."
+;; Marqueurs qui encadrent le corps du PV dans la reponse de l'agent.  Ils
+;; permettent d'ignorer tout ce que la CLI ecrit autour (en-tete, bilan) et,
+;; si une CLI reprend le prompt dans sa sortie, de ne garder que la reponse :
+;; on lit la DERNIERE paire de marqueurs.
+(defconst metal-secretaire--marqueur-debut "===PV-DEBUT===")
+(defconst metal-secretaire--marqueur-fin "===PV-FIN===")
+
+(defun metal-secretaire--prompt-pv (titre odj-texte verbatim-texte
+                                         &optional presents absents secretaire)
+  "Construit le prompt de redaction du PV, selon la forme des PV de l'Unite.
+PRESENTS et ABSENTS sont des listes de noms complets ; SECRETAIRE est le
+nom de la personne secretaire de seance, s'il est connu."
   (concat
-   "Tu es secretaire d'une assemblee departementale universitaire. "
-   "A partir du verbatim horodate ci-dessous et de l'ordre du jour fourni, "
-   "redige un proces-verbal en francais, formel et concis, au format Org-mode.\n\n"
-   "REGLES DE REDACTION :\n"
-   "- Structure le PV selon les points de l'ordre du jour (memes numeros, memes intitules), en sous-titres de niveau 2 (**).\n"
-   "- Pour chaque point : resume les deliberations en style indirect, sans verbatim.\n"
-   "- Identifie les PROPOSITIONS : « Proposition de X, appuyee par Y ».\n"
-   "- Indique l'issue des votes : « Adoptee a l'unanimite », « Adoptee sur division », ou le decompte.\n"
-   "- Termine par un sous-titre « ** Mandats confies » listant qui fait quoi et pour quand.\n"
-   "- N'invente jamais de nom, de chiffre ni de decision : si le verbatim est ambigu, ecris « [a preciser] ».\n"
-   "- Conserve les etiquettes « Intervenant N » si aucun nom n'est dit.\n"
-   "- Ne reproduis pas le verbatim ; produis une synthese deliberative.\n"
-   "- NE PRODUIS PAS le titre de niveau 1 (la section « Proces-verbal » est deja en place) : commence directement aux sous-titres de niveau 2.\n\n"
+   "Tu es secrétaire d'une assemblée départementale universitaire. "
+   "À partir du verbatim horodaté ci-dessous et de l'ordre du jour fourni, "
+   "rédige le corps du procès-verbal en français, au format Org-mode, "
+   "en suivant EXACTEMENT la forme habituelle des procès-verbaux de l'Unité "
+   "décrite ci-dessous.\n\n"
+   "Séance : " titre "\n"
+   "Membres présents : " (if presents (string-join presents ", ") "[liste non fournie]") "\n"
+   "Membres absents ou excusés : " (if absents (string-join absents ", ") "[liste non fournie]") "\n"
+   "Secrétaire de séance : " (or secretaire "[non indiqué]") "\n\n"
+   "FORME DU PROCÈS-VERBAL :\n"
+   "- Un sous-titre de niveau 2 (**) par point de l'ordre du jour, avec le numéro et l'intitulé "
+   "exacts de l'ordre du jour.  Les sous-points (4.1, a), b)…) sont des sous-titres de niveau 3 (***).\n"
+   "- Sous chaque titre : une synthèse en prose, au présent de l'indicatif, en phrases complètes, "
+   "formelle et concise.  Une courte liste à tirets est permise seulement pour énumérer les éléments "
+   "d'une présentation.\n"
+   "- Désigne les membres par l'initiale du prénom suivie du nom : « K. Hummel », "
+   "et pour un prénom composé « J.-P. Roy ».  Appuie-toi sur la liste des membres présents "
+   "pour l'orthographe des noms.  Une personne externe est présentée à sa première mention "
+   "par « M. » ou « Mme » suivi du prénom et du nom (« M. Marc Desrochers »), puis par "
+   "« M. Desrochers ».\n"
+   "- N'utilise JAMAIS les étiquettes « Intervenant N » du verbatim : identifie la personne par "
+   "le contexte (noms prononcés, rôle) ; si c'est impossible, écris « [nom à préciser] ».\n"
+   "- Point 1 (désignation du ou de la secrétaire) : « X accepte d'être la secrétaire de "
+   "l'Assemblée. » (ou « le secrétaire »).\n"
+   "- Propositions et votes, avec ces formules : « L'ordre du jour est proposé par X et appuyé "
+   "par Y.  L'ordre du jour est adopté sans opposition. » ; « Le projet … est proposé par X et "
+   "appuyé par Y.  Le projet est adopté sans opposition. » ; selon le cas « adopté à "
+   "l'unanimité », « adopté sur division » ou le décompte des voix.  Pour une élection : "
+   "« X est nominé et élu sans opposition. »  Une décision brève peut s'écrire « Adopté sans "
+   "opposition pour une durée du … au … ».\n"
+   "- Une correction demandée à un procès-verbal antérieur est mentionnée avant son adoption "
+   "(« X souligne que … Le procès-verbal corrigé est proposé par … »).\n"
+   "- Les questions posées et les réponses données sont rapportées en style indirect "
+   "(« X demande à Y … ; Y n'a pas la réponse mais va la fournir. »).\n"
+   "- Un point tenu à huis clos ne comporte que son titre suivi de « (huis clos) », sans aucun contenu.\n"
+   "- Si les questions diverses sont sans objet : « Aucune. »\n"
+   "- Termine par le sous-titre « ** Levée de l'assemblée » : « X propose la levée de "
+   "l'Assemblée, appuyé par Y.  La séance est levée à HH h MM. »\n"
+   "- Ne produis NI l'en-tête, NI la liste des présences, NI la signature : ils sont ajoutés "
+   "automatiquement.  Ne produis pas de titre de niveau 1.  Pas de section « Mandats confiés ».\n\n"
+   "EXACTITUDE :\n"
+   "- N'invente jamais de nom, de chiffre, d'heure ni de décision.  Si le verbatim est ambigu ou "
+   "visiblement mal transcrit, écris « [à préciser] » à l'endroit concerné.\n"
+   "- Un point de l'ordre du jour absent du verbatim (enregistrement incomplet) reçoit la mention "
+   "« [à préciser — point non capté par l'enregistrement] ».\n"
+   "- N'écris aucun fichier et n'exécute rien : retourne seulement le texte.\n\n"
+   "FORMAT DE LA RÉPONSE :\n"
+   "Encadre le corps du PV entre les deux marqueurs suivants, seuls sur leur ligne, "
+   "et n'écris rien en dehors :\n"
+   metal-secretaire--marqueur-debut "\n(corps du PV ici)\n" metal-secretaire--marqueur-fin "\n\n"
    "=== ORDRE DU JOUR ===\n" odj-texte "\n\n"
    "=== VERBATIM ===\n" verbatim-texte "\n\n"
-   "=== FIN ===\n"
-   "Rends UNIQUEMENT le corps du proces-verbal Org-mode (sous-titres niveau 2), sans commentaire."))
+   "=== FIN DES DONNÉES ===\n"))
+
+(defun metal-secretaire--extraire-pv (raw)
+  "Corps du PV entre la DERNIERE paire de marqueurs de RAW, ou nil."
+  (when (stringp raw)
+    (let ((d nil) (pos 0))
+      (while (setq pos (string-search metal-secretaire--marqueur-debut raw pos))
+        (setq d pos
+              pos (+ pos (length metal-secretaire--marqueur-debut))))
+      (when d
+        (let* ((apres (+ d (length metal-secretaire--marqueur-debut)))
+               (f (string-search metal-secretaire--marqueur-fin raw apres))
+               (corps (and f (string-trim (substring raw apres f)))))
+          (unless (or (null corps)
+                      (string-empty-p corps)
+                      (string= corps "(corps du PV ici)"))
+            ;; Retirer une enveloppe ``` eventuelle ajoutee par l'agent.
+            (when (string-prefix-p "```" corps)
+              (setq corps (string-trim
+                           (replace-regexp-in-string
+                            "\\````[^\n]*\n\\|\n```\\'" "" corps))))
+            (concat corps "\n")))))))
+
+(defun metal-secretaire--agent-pv ()
+  "Identifiant de l'agent qui redige le PV (symbole), ou nil."
+  (let ((a metal-secretaire-agent-pv))
+    (cond ((null a) (and (boundp 'metal-agent-provider) metal-agent-provider))
+          ((stringp a) (intern a))   ; ancienne valeur \"claude\" en chaine
+          (t a))))
 
 ;;;###autoload
 (defun metal-secretaire-rediger-pv ()
   "Genere le PV a partir de l'ordre du jour et du verbatim du .sec courant.
-Insere le resultat sous une section « Proces-verbal » placee juste apres
-la section ordre du jour.  Delegue a `metal-agent' si disponible."
+La requete passe par le moteur d'agents de MetalEmacs (`metal-agent'),
+avec l'agent `metal-secretaire-agent-pv' (par defaut l'agent actif).  Le
+resultat est insere sous une section « Procès-verbal » placee juste apres
+la section ordre du jour ; un PV existant est remplace."
   (interactive)
   (metal-secretaire--assert-sec)
+  (unless (require 'metal-agent nil t)
+    (user-error "Module metal-agent introuvable : le PV ne peut pas être rédigé"))
   (let ((verbatim-region (metal-secretaire--region-section
-                          metal-secretaire-titre-verbatim)))
+                          metal-secretaire-titre-verbatim))
+        (agent (metal-secretaire--agent-pv)))
     (unless verbatim-region
-      (user-error "Aucune section « %s » : transcrivez d'abord la seance"
+      (user-error "Aucune section « %s » : transcrivez d'abord la séance"
                   metal-secretaire-titre-verbatim))
+    (unless agent
+      (user-error "Aucun agent IA sélectionné — voir l'Assistant (M-x metal-deps-afficher-etat)"))
+    (when (and metal-agent--process-courant
+               (process-live-p metal-agent--process-courant))
+      (user-error "Une requête agent est déjà en cours ; attendez sa fin"))
+    (when (and (metal-secretaire--region-section metal-secretaire-titre-pv)
+               (not (y-or-n-p "Un procès-verbal existe déjà. Le remplacer ? ")))
+      (user-error "Rédaction annulée"))
     (let* ((titre (metal-secretaire--titre-document))
            (odj-texte (metal-secretaire--texte-ordre-du-jour))
            (verbatim-texte (buffer-substring-no-properties
                             (car verbatim-region) (cdr verbatim-region)))
-           (prompt (metal-secretaire--prompt-pv titre odj-texte verbatim-texte))
-           (cible (current-buffer)))
-      (cond
-       ((fboundp 'metal-agent-requete-libre)
-        (metal-agent-requete-libre
-         prompt
-         :agent metal-secretaire-agent-pv
-         :callback (lambda (reponse)
-                     (when (buffer-live-p cible)
-                       (with-current-buffer cible
-                         (metal-secretaire--inserer-pv reponse)))))
-        (message "Redaction du PV deleguee a %s..." metal-secretaire-agent-pv))
-       (t
-        (let ((buf (get-buffer-create (format "*PV a soumettre — %s*" titre))))
-          (with-current-buffer buf
-            (erase-buffer) (insert prompt) (goto-char (point-min)))
-          (display-buffer buf)
-          (message "metal-agent absent : prompt depose dans %s."
-                   (buffer-name buf))))))))
+           (prompt (metal-secretaire--prompt-pv
+                    titre odj-texte verbatim-texte
+                    (metal-secretaire--liste-mot-cle "PRESENTS")
+                    (metal-secretaire--liste-mot-cle "ABSENTS")
+                    (metal-secretaire--mot-cle "SECRETAIRE")))
+           (entete (metal-secretaire--entete-pv))
+           (signature (metal-secretaire--signature-pv))
+           (cible (current-buffer))
+           (metal-agent-provider agent)
+           (metal-agent-timeout (max metal-agent-timeout
+                                     metal-secretaire-delai-pv)))
+      (unless (metal-agent-disponible-p)
+        (user-error "Agent « %s » introuvable — voir l'Assistant MetalEmacs" agent))
+      ;; Un agent qui recoit son prompt en argument (agy) est limite par la
+      ;; longueur de la ligne de commande sous Windows.
+      (when (and (eq system-type 'windows-nt)
+                 (not (metal-agent--current-prompt-via-stdin-p))
+                 (> (length prompt) 30000))
+        (user-error "Verbatim trop long pour %s sous Windows : choisissez Claude ou ChatGPT"
+                    (metal-agent--current-label)))
+      ;; Le tampon .sec sert de source : dossier de travail et, pour les
+      ;; agents isoles, fichier copie dans le dossier temporaire.
+      (setq metal-agent--source-buffer cible)
+      (metal-agent--run-codex
+       prompt
+       (format "procès-verbal — %s" titre)
+       (lambda (code raw)
+         (let ((corps (and (= code 0) (metal-secretaire--extraire-pv raw)))
+               (sortie (let ((metal-agent-provider agent))
+                         (metal-agent--current-buffer-name))))
+           (cond
+            ((and corps (buffer-live-p cible))
+             (with-current-buffer cible
+               (metal-secretaire--inserer-pv (concat entete corps signature)))
+             (message "Procès-verbal inséré dans %s — à relire avant diffusion."
+                      (buffer-name cible)))
+            ((not (buffer-live-p cible))
+             (message "Le .sec a été fermé : PV non inséré (réponse dans %s)." sortie))
+            (t
+             (when (get-buffer sortie) (display-buffer sortie))
+             (message (if (= code 0)
+                          "Réponse de l'agent sans PV exploitable — voir %s."
+                        "Erreur de l'agent — voir %s.")
+                      sortie)))))
+       (format "Rédaction du PV (%s)"
+               (or (metal-agent--current-label) agent)))
+      (message "Rédaction du PV lancée avec %s…"
+               (or (metal-agent--current-label) agent)))))
 
 (defun metal-secretaire--inserer-pv (corps)
   "Insere CORPS comme section « Proces-verbal » apres l'ordre du jour."
@@ -774,6 +1187,23 @@ la section ordre du jour.  Delegue a `metal-agent' si disponible."
 ;;;; Re-etiquetage des intervenants
 ;;;; ------------------------------------------------------------------
 
+(defun metal-secretaire--renommer (ancien nouveau)
+  "Remplacer ANCIEN par NOUVEAU dans tout le buffer courant ; renvoie le nombre.
+Le remplacement porte sur des mots entiers : « Intervenant 1 » ne touche
+pas « Intervenant 10 »."
+  (let* ((mot (lambda (c) (and c (memq (char-syntax c) '(?w ?_)))))
+         (re (concat (if (funcall mot (aref ancien 0)) "\\b" "")
+                     (regexp-quote ancien)
+                     (if (funcall mot (aref ancien (1- (length ancien)))) "\\b" "")))
+         (n 0)
+         (case-fold-search nil))
+    (save-excursion
+      (goto-char (point-min))
+      (while (re-search-forward re nil t)
+        (replace-match nouveau t t)
+        (setq n (1+ n))))
+    n))
+
 ;;;###autoload
 (defun metal-secretaire-renommer-intervenant (ancien nouveau)
   "Remplace toutes les occurrences d'ANCIEN par NOUVEAU dans le buffer."
@@ -783,85 +1213,319 @@ la section ordre du jour.  Delegue a `metal-agent' si disponible."
          (read-string "Nouveau nom : ")))
   (when (string-empty-p (string-trim ancien))
     (user-error "Etiquette source vide"))
-  (save-excursion
-    (goto-char (point-min))
-    (let ((n 0))
-      (while (search-forward ancien nil t)
-        (replace-match nouveau t t)
-        (setq n (1+ n)))
-      (message "%d occurrence(s) de « %s » remplacee(s) par « %s »"
-               n ancien nouveau))))
+  (message "%d occurrence(s) de « %s » remplacee(s) par « %s »"
+           (metal-secretaire--renommer ancien nouveau) ancien nouveau))
 
 ;;;; ------------------------------------------------------------------
-;;;; Barre d'outils : bouton 🗒️ (bascule) + barre secretaire etendue
+;;;; Liste des intervenants, avec extraits a ecouter
 ;;;; ------------------------------------------------------------------
 ;;
-;; Pattern calque sur metal-agent : `metal-secretaire-toolbar-buttons' renvoie
-;; soit le bouton compact (🗒️ seul) quand `metal-secretaire-active' est nil,
-;; soit la barre etendue quand il est non nil.  C'est `metal-toolbar-build'
-;; (avec :secretaire t) qui masque les boutons Org quand la barre est active.
+;; Chaque etiquette du verbatim (« Intervenant 3 », ou un nom deja donne)
+;; est listee avec quelques extraits : les tours de parole les plus longs,
+;; ou la voix s'entend le mieux.  ▶ joue l'extrait avec ffplay (ffmpeg) ou
+;; mpv, a partir du debut du tour de parole (voir
+;; `metal-secretaire-extrait-avance' pour commencer un peu avant).
+
+(defcustom metal-secretaire-extrait-avance 0
+  "Secondes ecoutees avant le debut d'un tour de parole (0 : aucune)."
+  :type 'integer
+  :group 'metal-secretaire)
+
+(defcustom metal-secretaire-extrait-duree 10
+  "Secondes ecoutees a partir du debut du tour de parole."
+  :type 'integer
+  :group 'metal-secretaire)
+
+(defcustom metal-secretaire-extraits-par-intervenant 3
+  "Nombre d'extraits proposes pour chaque intervenant."
+  :type 'integer
+  :group 'metal-secretaire)
+
+(defconst metal-secretaire--tampon-intervenants "*Secrétaire — intervenants*")
+
+(defvar metal-secretaire--lecture nil
+  "Processus de lecture audio en cours, ou nil.")
+
+(defvar-local metal-secretaire--intervenants-source nil
+  "Buffer .sec decrit par le tampon des intervenants.")
+
+(defun metal-secretaire--secondes (horodatage)
+  "Convertir « HH:MM:SS » en secondes."
+  (let ((p (mapcar #'string-to-number (split-string horodatage ":"))))
+    (+ (* 3600 (nth 0 p)) (* 60 (nth 1 p)) (nth 2 p))))
+
+(defun metal-secretaire--tours-de-parole ()
+  "Liste (ETIQUETTE SECONDES HORODATAGE TEXTE) des tours du verbatim courant."
+  (let ((region (metal-secretaire--region-section metal-secretaire-titre-verbatim))
+        (tours '()))
+    (when region
+      (save-excursion
+        (goto-char (car region))
+        (while (re-search-forward
+                "^\\*\\*[ \t]+\\[\\([0-9]+:[0-9]+:[0-9]+\\)\\][ \t]+\\(.+?\\)[ \t]*$"
+                (cdr region) t)
+          (let* ((hd (match-string-no-properties 1))
+                 (etiquette (match-string-no-properties 2))
+                 (debut (1+ (line-end-position)))
+                 (fin (save-excursion
+                        (if (re-search-forward "^\\*" (cdr region) t)
+                            (line-beginning-position)
+                          (cdr region)))))
+            (push (list etiquette (metal-secretaire--secondes hd) hd
+                        (string-trim (buffer-substring-no-properties
+                                      (min debut fin) fin)))
+                  tours)))))
+    (nreverse tours)))
+
+(defun metal-secretaire--audio-de-la-seance ()
+  "Fichier audio de la seance : #+AUDIO: s'il existe, sinon choisi dans le dossier."
+  (let ((a (metal-secretaire--mot-cle "AUDIO")))
+    (or (and a
+             (let ((f (expand-file-name a (file-name-directory buffer-file-name))))
+               (and (file-readable-p f) f)))
+        (metal-secretaire--trouver-audio))))
+
+(defun metal-secretaire--commande-lecture (audio debut duree)
+  "Commande de lecture de AUDIO de DEBUT a DEBUT+DUREE secondes, ou nil."
+  (cond
+   ((executable-find "ffplay")
+    (list "ffplay" "-nodisp" "-autoexit" "-loglevel" "quiet"
+          "-ss" (number-to-string debut) "-t" (number-to-string duree) audio))
+   ((executable-find "mpv")
+    (list "mpv" "--no-video" "--really-quiet"
+          (format "--start=%d" debut) (format "--length=%d" duree) audio))))
+
+(defun metal-secretaire-arreter-lecture ()
+  "Arreter l'extrait en cours d'ecoute."
+  (interactive)
+  (when (process-live-p metal-secretaire--lecture)
+    (delete-process metal-secretaire--lecture))
+  (setq metal-secretaire--lecture nil))
+
+(defun metal-secretaire--ecouter (audio secondes)
+  "Ecouter AUDIO autour de SECONDES (avance comprise)."
+  (let* ((debut (max 0 (- secondes metal-secretaire-extrait-avance)))
+         (duree (+ (- secondes debut) metal-secretaire-extrait-duree))
+         (cmd (metal-secretaire--commande-lecture audio debut duree)))
+    (unless cmd
+      (user-error "Lecteur introuvable : installez ffmpeg (macOS : brew install ffmpeg ; Windows : scoop install ffmpeg)"))
+    (metal-secretaire-arreter-lecture)
+    (setq metal-secretaire--lecture
+          (make-process :name "metal-secretaire-lecture" :command cmd
+                        :noquery t :connection-type 'pipe))
+    (message "Écoute à partir de %s (s : arrêter)"
+             (format-seconds "%.2h:%.2m:%.2s" debut))))
+
+(defun metal-secretaire--extraits (tours n)
+  "Les N tours les plus longs de TOURS, remis dans l'ordre chronologique."
+  (sort (seq-take (sort (copy-sequence tours)
+                        (lambda (a b) (> (length (nth 3 a)) (length (nth 3 b)))))
+                  n)
+        (lambda (a b) (< (nth 1 a) (nth 1 b)))))
+
+(defvar metal-secretaire-intervenants-mode-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map special-mode-map)
+    (define-key map (kbd "s") #'metal-secretaire-arreter-lecture)
+    (define-key map (kbd "g") #'metal-secretaire-intervenants-rafraichir)
+    (define-key map (kbd "TAB") #'forward-button)
+    (define-key map (kbd "<backtab>") #'backward-button)
+    map)
+  "Touches du tampon des intervenants.")
+
+(define-derived-mode metal-secretaire-intervenants-mode special-mode
+  "Secrétaire-Intervenants"
+  "Liste des intervenants du verbatim, avec extraits a ecouter.
+\\{metal-secretaire-intervenants-mode-map}"
+  (setq-local truncate-lines t)
+  (setq-local header-line-format
+              (propertize " Intervenants — ▶ écouter · [Nommer] · s : arrêter · g : actualiser · q : fermer"
+                          'face '(:weight bold))))
+
+(defun metal-secretaire--nommer-depuis-liste (etiquette)
+  "Demander un nom pour ETIQUETTE et le remplacer dans le .sec source."
+  (let* ((source metal-secretaire--intervenants-source)
+         (noms (with-current-buffer source
+                 (delete-dups
+                  (append (metal-secretaire--liste-mot-cle "PRESENTS")
+                          (let ((s (metal-secretaire--mot-cle "SECRETAIRE")))
+                            (and s (list s)))))))
+         (nom (string-trim (completing-read
+                            (format "Nom pour « %s » : " etiquette) noms))))
+    (unless (string-empty-p nom)
+      (let ((n (with-current-buffer source
+                 (prog1 (metal-secretaire--renommer etiquette nom)
+                   (when buffer-file-name (save-buffer))))))
+        (message "« %s » → « %s » (%d occurrence(s))" etiquette nom n)
+        (metal-secretaire-intervenants-rafraichir)))))
+
+(defun metal-secretaire-intervenants-rafraichir ()
+  "Redessiner la liste des intervenants."
+  (interactive)
+  (let* ((buf (get-buffer metal-secretaire--tampon-intervenants))
+         (source (and buf (buffer-local-value
+                           'metal-secretaire--intervenants-source buf))))
+    (when (buffer-live-p source)
+      (let* ((tours (with-current-buffer source (metal-secretaire--tours-de-parole)))
+             (audio (with-current-buffer source (metal-secretaire--audio-de-la-seance)))
+             (etiquettes (delete-dups (mapcar #'car tours))))
+        (with-current-buffer buf
+          (let ((inhibit-read-only t)
+                (ligne (line-number-at-pos)))
+            (erase-buffer)
+            (insert (format "Audio : %s\n"
+                            (if audio (file-name-nondirectory audio) "aucun")))
+            (dolist (et etiquettes)
+              (let ((siens (seq-filter (lambda (tr) (equal (car tr) et)) tours))
+                    (etiquette et))
+                (insert "\n" (propertize et 'face '(:weight bold :height 1.1))
+                        (format "   %d tour(s) de parole   " (length siens)))
+                (insert-button "[Nommer]"
+                               'action (lambda (_b)
+                                         (metal-secretaire--nommer-depuis-liste etiquette))
+                               'follow-link t
+                               'help-echo "Remplacer cette étiquette par un nom dans tout le .sec")
+                (insert "\n")
+                (dolist (tr (metal-secretaire--extraits
+                             siens metal-secretaire-extraits-par-intervenant))
+                  (let ((sec (nth 1 tr))
+                        (texte (replace-regexp-in-string "[\n\t]+" " " (nth 3 tr))))
+                    (insert "  ")
+                    (if audio
+                        (insert-button "▶"
+                                       'action (lambda (_b)
+                                                 (metal-secretaire--ecouter audio sec))
+                                       'follow-link t
+                                       'help-echo "Écouter cet extrait")
+                      (insert " "))
+                    (insert (format " %s  « %s »\n" (nth 2 tr)
+                                    (truncate-string-to-width texte 90 nil nil "…")))))))
+            (goto-char (point-min))
+            (forward-line (1- ligne))))))))
+
+;;;###autoload
+(defun metal-secretaire-intervenants ()
+  "Lister les intervenants du verbatim, avec extraits a ecouter et a nommer."
+  (interactive)
+  (metal-secretaire--assert-sec)
+  (unless (metal-secretaire--region-section metal-secretaire-titre-verbatim)
+    (user-error "Aucune section « %s » : transcrivez d'abord la séance"
+                metal-secretaire-titre-verbatim))
+  (let ((source (current-buffer))
+        (buf (get-buffer-create metal-secretaire--tampon-intervenants)))
+    (with-current-buffer buf
+      (metal-secretaire-intervenants-mode)
+      (setq metal-secretaire--intervenants-source source)
+      (add-hook 'kill-buffer-hook #'metal-secretaire-arreter-lecture nil t))
+    (metal-secretaire-intervenants-rafraichir)
+    (pop-to-buffer buf)))
+
+;;;; ------------------------------------------------------------------
+;;;; Barre d'outils : boutons du secretaire dans la barre de l'agent
+;;;; ------------------------------------------------------------------
+;;
+;; Dans un .sec, il n'y a plus de bouton propre au secretaire : le bouton
+;; Agent 👤 de la barre Org deplie la barre de l'agent, ou metal-agent
+;; insere, juste apres 👤, le menu « Secrétaire ▼ » de la seance, suivi
+;; des boutons habituels de l'agent.  Le lien passe par
+;; `metal-agent-segments-par-document', ou ce module s'inscrit.
+
+(defvar metal-agent-segments-par-document)
+(declare-function metal-agent-toggle-active "metal-agent" ())
 
 (defun metal-secretaire--bouton (icon tooltip command)
-  "Bouton header-line via la primitive publique `metal-toolbar-button'."
+  "Bouton de barre via la primitive publique `metal-toolbar-button'.
+Memes emplacements de clic que les boutons de metal-agent."
   (metal-toolbar-button
-   (metal-toolbar-emoji icon) tooltip command 'header-line))
+   (metal-toolbar-emoji icon) tooltip command
+   '(header-line mode-line nil-event)))
 
-(defun metal-secretaire-toolbar-compact ()
-  "Segment compact : bouton 🗒️ seul, qui active la barre secretaire."
+(defun metal-secretaire--menu-carte ()
+  "Carte du menu Secrétaire (construite a chaque ouverture)."
+  (let ((carte (make-sparse-keymap "Secrétaire"))
+        (entrees
+         (append
+          '(("Importer l'ordre du jour…" . metal-secretaire-creer-depuis-odj)
+            ("Ouvrir l'enregistreur" . metal-secretaire-enregistrer)
+            ("Transcrire l'audio" . metal-secretaire-transcrire)
+            ("Nommer les intervenants…" . metal-secretaire-intervenants)
+            ("Rédiger le procès-verbal" . metal-secretaire-rediger-pv)
+            ("--")
+            ("Modèle de transcription…" . metal-secretaire-choisir-modele)
+            ("Aide" . metal-secretaire-aide))
+          (and (process-live-p metal-secretaire--process-courant)
+               '(("--")
+                 ("Interrompre la transcription" . metal-secretaire-interrompre))))))
+    ;; `define-key' empile : on insere a l'envers pour garder l'ordre.
+    (let ((i 0))
+      (dolist (e (reverse entrees))
+        (setq i (1+ i))
+        (define-key carte (vector (intern (format "e%d" i)))
+                    (if (null (cdr e))
+                        '(menu-item "--")
+                      `(menu-item ,(car e) ,(cdr e))))))
+    carte))
+
+;;;###autoload
+(defun metal-secretaire-menu ()
+  "Ouvrir le menu Secrétaire (importer, transcrire, nommer, rédiger…)."
+  (interactive)
+  (if (display-popup-menus-p)
+      (popup-menu (metal-secretaire--menu-carte)
+                  (and (mouse-event-p last-input-event) last-input-event))
+    ;; Terminal : choix au minibuffer.
+    (let* ((carte (metal-secretaire--menu-carte))
+           (choix '()))
+      (map-keymap (lambda (_k def)
+                    (when (and (consp def) (eq (car def) 'menu-item)
+                               (nth 2 def))
+                      (push (cons (nth 1 def) (nth 2 def)) choix)))
+                  carte)
+      (let ((cmd (cdr (assoc (completing-read "Secrétaire : " (nreverse choix) nil t)
+                             choix))))
+        (when cmd (call-interactively cmd))))))
+
+(defun metal-secretaire-toolbar-segment ()
+  "Entree « Secrétaire ▾ » inseree dans la barre de l'agent d'un .sec."
   (concat
-   (metal-toolbar-separator)
    (metal-toolbar-button
-    (metal-toolbar-emoji "🗒️" :color metal-secretaire-couleur)
-    "Activer la barre du secrétaire d'assemblée"
-    #'metal-secretaire-toggle-active
-    'header-line)))
-
-(defun metal-secretaire-toolbar-expanded ()
-  "Barre secretaire complete (quand `metal-secretaire-active')."
-  (let ((transcription (process-live-p metal-secretaire--process-courant)))
-    (concat
-     (metal-toolbar-separator)
-     (metal-toolbar-button
-      (metal-toolbar-emoji "🗒️" :color metal-secretaire-couleur)
-      "Réduire la barre du secrétaire (revenir aux boutons Org)"
-      #'metal-secretaire-toggle-active
-      'header-line)
-     "   "
-     ;; Enregistrement : ouvre une app native (QuickTime/Dictaphone).
-     (metal-secretaire--bouton "⏺️" "Ouvrir l'enregistreur audio"
-                               #'metal-secretaire-enregistrer)
-     " "
-     ;; Transcription (audio -> texte) : 📝 plutot que 🎙️ (qui evoque la
-     ;; captation, pas la mise en texte).
-     (metal-secretaire--bouton "📝" "Transcrire l'audio de la séance (Gladia)"
-                               #'metal-secretaire-transcrire)
-     " "
-     (metal-secretaire--bouton "🏷️" "Renommer un intervenant"
-                               #'metal-secretaire-renommer-intervenant)
-     " "
-     (metal-secretaire--bouton "📋" "Rédiger le procès-verbal"
-                               #'metal-secretaire-rediger-pv)
-     (if transcription
-         (concat
-          " " (metal-toolbar-separator) " "
-          (metal-secretaire--bouton "❌" "Interrompre la transcription"
-                                    #'metal-secretaire-interrompre))
-       ""))))
+    (concat (metal-toolbar-emoji "🗒️" :color metal-secretaire-couleur)
+            " Secrétaire "
+            (metal-toolbar-char "▼"))
+    "Secrétaire : importer l'ordre du jour, transcrire, nommer les intervenants, rédiger le procès-verbal"
+    #'metal-secretaire-menu
+    '(header-line mode-line nil-event))
+   (if (process-live-p metal-secretaire--process-courant)
+       (concat "   "
+               (metal-secretaire--bouton "❌" "Interrompre la transcription"
+                                         #'metal-secretaire-interrompre))
+     "")
+   " "
+   (metal-toolbar-separator)
+   "  "))
 
 (defun metal-secretaire-toolbar-buttons ()
-  "Segment secretaire a greffer dans la barre Org (via :secretaire t).
-Compact (🗒️) si inactif, etendu si `metal-secretaire-active'."
-  (if metal-secretaire-active
-      (metal-secretaire-toolbar-expanded)
-    (metal-secretaire-toolbar-compact)))
+  "Ancien segment 🗒️ de la barre Org : desormais vide.
+Les boutons de la seance s'affichent dans la barre de l'agent (bouton 👤) ;
+cette fonction reste definie pour les appels `metal-toolbar-build'
+:secretaire t."
+  "")
 
 ;;;###autoload
 (defun metal-secretaire-toggle-active ()
-  "Basculer entre la barre Org et la barre du secrétaire."
+  "Deplier ou replier la barre de l'agent (comme le bouton 👤)."
   (interactive)
-  (setq metal-secretaire-active (not metal-secretaire-active))
-  (force-mode-line-update t)
-  (redraw-display))
+  (if (fboundp 'metal-agent-toggle-active)
+      (metal-agent-toggle-active)
+    (user-error "Module metal-agent non chargé")))
+
+;; La liste n'existe que dans les versions recentes de metal-agent : avec
+;; une version plus ancienne, on ne fait rien plutot que de signaler une erreur.
+(with-eval-after-load 'metal-agent
+  (when (boundp 'metal-agent-segments-par-document)
+    (add-to-list 'metal-agent-segments-par-document
+                 '(metal-secretaire--buffer-sec-p
+                   . metal-secretaire-toolbar-segment))))
 
 (defun metal-secretaire--rafraichir-toolbar ()
   "Force le rafraichissement des header-lines des buffers .sec."

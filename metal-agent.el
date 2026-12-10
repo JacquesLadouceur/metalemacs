@@ -3640,6 +3640,25 @@ l'emplacement d'affichage du bouton Agent."
 ;;     "Réduire la toolbar Codex")
 ;;    (metal-agent--padding)))
 
+(defvar metal-agent-segments-par-document nil
+  "Boutons propres à un type de document, ajoutés à la barre de l'agent.
+Liste de (PRÉDICAT . FONCTION).  Quand la barre agent est dépliée dans
+un tampon où PRÉDICAT (appelé sans argument) est vrai, la chaîne rendue
+par FONCTION est insérée juste après le bouton 👤, devant les boutons
+habituels de l'agent.  Les modules s'y inscrivent eux-mêmes ; ex.
+metal-secretaire pour les fichiers .sec (⏺️ 📝 🏷️ 📋).")
+
+(defun metal-agent--segments-document ()
+  "Boutons propres au document courant (voir `metal-agent-segments-par-document')."
+  (mapconcat (lambda (entree)
+               (or (and (functionp (car entree))
+                        (fboundp (cdr entree))
+                        (ignore-errors (funcall (car entree)))
+                        (ignore-errors (funcall (cdr entree))))
+                   ""))
+             metal-agent-segments-par-document
+             ""))
+
 (defun metal-agent-toolbar-expanded ()
   "Toolbar agent complète (emoji).
 Le label des infobulles s'adapte au provider courant.  Le choix des
@@ -3661,6 +3680,8 @@ sélecteur de profil) restent toujours présents."
       #'metal-agent-toggle-active
       (format "Réduire la toolbar %s (revenir au mode compact)" label))
      "   "
+     ;; Boutons propres au document (ex. secrétaire d'assemblée dans un .sec)
+     (metal-agent--segments-document)
      ;; Corriger / Réviser — configurable :corriger
      (if (metal-agent--bouton-visible-p :corriger)
          (concat
