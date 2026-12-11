@@ -4009,6 +4009,10 @@ Remplace `metal-agent-timeout' pendant le traitement en lot."
 (defconst metal-agent-lot-buffer-name "*Lot agent*"
   "Nom du tampon de suivi du traitement en lot.")
 
+(defconst metal-agent-lot--invite-sortie
+  "Sortie (nom complet = un seul fichier, .extension = un fichier par entrée) : "
+  "Invite du fichier de sortie d'un lot.")
+
 (defconst metal-agent-lot--taille-argument-max 30000
   "Taille maximale d'un prompt passé en argument de ligne de commande.
 Sous Windows, une ligne de commande est limitée à 32 767 caractères :
@@ -4201,25 +4205,75 @@ Un nom de fichier complet (sens.tsv) n'est pas pris pour un motif."
                 (concat "*" m))))
             (metal-agent-lot--mots texte)))
 
-(defun metal-agent-lot--lire-modele-sortie (defaut base)
-  "Demander un modèle de sortie contenant « {nom} », à partir de DEFAUT."
-  (let ((m (string-trim
-            (read-string "Modèle de sortie ({nom} = nom de l'entrée) : "
-                         (file-relative-name defaut base)))))
-    (unless (string-search "{nom}" m)
-      (user-error "Le modèle doit contenir {nom}"))
-    (expand-file-name m base)))
+(defun metal-agent-lot--normaliser-sortie (texte base)
+  "Nom de sortie saisi TEXTE, ramené à la forme interne, relatif à BASE.
+Forme courte, la plus naturelle :
+  « .qmd » ou « *.qmd »  → un fichier par entrée, même nom, extension
+                            .qmd (cours1.org → cours1.qmd) ;
+  « *-sens.tsv »         → l'astérisque tient lieu du nom de l'entrée ;
+  « qmd/*.qmd »          → idem, dans le sous-dossier qmd.
+La forme interne « {nom} » reste acceptée telle quelle.  Un nom sans
+astérisque (« sens.tsv ») désigne un fichier unique."
+  (let* ((texte (string-trim texte))
+         (dir (file-name-directory texte))
+         (nom (file-name-nondirectory texte))
+         (nom (cond ((string-match "\\`\\.\\([[:alnum:]]+\\)\\'" nom)
+                     (concat "{nom}." (match-string 1 nom)))
+                    ((string-search "*" nom)
+                     (replace-regexp-in-string "\\*" "{nom}" nom t t))
+                    (t nom))))
+    (expand-file-name (concat (or dir "") nom) base)))
 
-(defun metal-agent-lot--libelle-sortie (sortie)
+(defun metal-agent-lot--lire-extension-sortie (texte motif dossier)
+  "Sortie « un fichier par entrée » si TEXTE nomme une extension de sortie.
+L'extension retenue est la première qui diffère de celle de MOTIF :
+« Convertis chaque fichier .org en .qmd » → cours1.org donne
+cours1.qmd, dans DOSSIER.  Nil si TEXTE n'en nomme aucune autre."
+  (let ((ext-entree (downcase (or (and motif (file-name-extension motif)) ""))))
+    (seq-some (lambda (m)
+                (when (string-match
+                       "\\`\\*?\\.\\([[:alpha:]][[:alnum:]]*\\)\\'" m)
+                  (let ((ext (match-string 1 m)))
+                    (unless (string= (downcase ext) ext-entree)
+                      (expand-file-name (concat "{nom}." ext) dossier)))))
+              (metal-agent-lot--mots texte))))
+
+(defun metal-agent-lot--lire-modele-sortie (defaut base)
+  "Demander une sortie par entrée (« .qmd », « *-sens.tsv »), à partir de DEFAUT."
+  (let ((m (metal-agent-lot--normaliser-sortie
+            (read-string "Sortie par entrée (.extension, ou nom avec * pour le nom de l'entrée) : "
+                         (metal-agent-lot--forme-courte
+                          (file-relative-name defaut base)))
+            base)))
+    (unless (metal-agent-lot--multiple-p m)
+      (user-error "Indiquez une extension (.qmd) ou un nom avec * (*-sens.tsv)"))
+    m))
+
+(defun metal-agent-lot--forme-courte (chemin)
+  "CHEMIN avec « {nom} » écrit « * », comme on le saisit."
+  (replace-regexp-in-string "{nom}" "*" chemin t t))
+
+(defun metal-agent-lot--libelle-sortie (sortie &optional exemple)
+  "Description de SORTIE ; EXEMPLE, un fichier d'entrée, illustre une
+sortie par entrée (« cours1.org → cours1.qmd »)."
   (if (metal-agent-lot--multiple-p sortie)
-      (format "un fichier par entrée — %s" (abbreviate-file-name sortie))
+      (format "un fichier par entrée — %s%s"
+              (abbreviate-file-name (metal-agent-lot--forme-courte sortie))
+              (if exemple
+                  (format "  (%s → %s)"
+                          (file-name-nondirectory exemple)
+                          (file-relative-name
+                           (metal-agent-lot--sortie-de sortie exemple)
+                           (file-name-directory exemple)))
+                ""))
     (format "un seul fichier — %s" (abbreviate-file-name sortie))))
 
-(defun metal-agent-lot--resume (dossier motif sortie n)
-  (format "Dossier : %s\nMotif   : %s (%s)\nSortie  : %s"
-          (abbreviate-file-name dossier) motif
-          (if (> n 0) (format "%d fichier(s)" n) "aucun fichier")
-          (metal-agent-lot--libelle-sortie sortie)))
+(defun metal-agent-lot--resume (dossier motif sortie fichiers)
+  (let ((n (length fichiers)))
+    (format "Dossier : %s\nMotif   : %s (%s)\nSortie  : %s"
+            (abbreviate-file-name dossier) motif
+            (if (> n 0) (format "%d fichier(s)" n) "aucun fichier")
+            (metal-agent-lot--libelle-sortie sortie (car fichiers)))))
 
 ;;; --- Commandes ----------------------------------------------------------
 
@@ -4255,12 +4309,17 @@ progression s'affiche dans le tampon *Lot agent*."
                                  nil 'metal-agent-lot--historique-demandes)))
          (_ (when (string-empty-p consigne) (user-error "Consigne vide")))
          (dossier (or (metal-agent-lot--lire-dossier consigne base) base))
+         (motif-lu (metal-agent-lot--lire-motif consigne))
          (sortie (or (metal-agent-lot--lire-sortie consigne base)
-                     (expand-file-name
-                      (read-file-name "Fichier de sortie : " base nil nil
-                                      metal-agent-lot-sortie-defaut)
+                     (metal-agent-lot--lire-extension-sortie
+                      consigne (or motif-lu metal-agent-lot-motif-defaut)
+                      dossier)
+                     (metal-agent-lot--normaliser-sortie
+                      (read-file-name
+                       metal-agent-lot--invite-sortie base
+                       (expand-file-name metal-agent-lot-sortie-defaut base))
                       base)))
-         (motif (or (metal-agent-lot--lire-motif consigne)
+         (motif (or motif-lu
                     (let ((m (string-trim
                               (read-string
                                (format "Motif des fichiers (défaut %s) : "
@@ -4275,7 +4334,7 @@ progression s'affiche dans le tampon *Lot agent*."
         (setq fichiers (metal-agent-lot--fichiers dossier motif sortie))
         (pcase (car (read-multiple-choice
                      (concat (metal-agent-lot--resume dossier motif sortie
-                                                      (length fichiers))
+                                                      fichiers)
                              "\n")
                      (append (when fichiers '((?l "lancer")))
                              '((?d "dossier") (?m "motif") (?s "sortie"))
@@ -4293,14 +4352,16 @@ progression s'affiche dans le tampon *Lot agent*."
           (?s (setq sortie
                     (if (metal-agent-lot--multiple-p sortie)
                         (metal-agent-lot--lire-modele-sortie sortie base)
-                      (expand-file-name
-                       (read-file-name "Fichier de sortie : "
-                                       (file-name-directory sortie) nil nil
-                                       (file-name-nondirectory sortie))))))
+                      (metal-agent-lot--normaliser-sortie
+                       (read-file-name
+                        metal-agent-lot--invite-sortie
+                        (file-name-directory sortie) sortie nil
+                        (file-name-nondirectory sortie))
+                       base))))
           (?p (setq sortie
                     (metal-agent-lot--lire-modele-sortie
                      (expand-file-name
-                      (concat "{nom}-" (file-name-nondirectory sortie))
+                      (concat "{nom}." (or (file-name-extension sortie) "txt"))
                       (file-name-directory sortie))
                      base)))
           (?u (setq sortie
@@ -4780,7 +4841,8 @@ défaut le dossier des sorties."
                         (length (metal-agent-lot-fichiers lot)))
                 (format "Sortie  : %s\n"
                         (metal-agent-lot--libelle-sortie
-                         (metal-agent-lot-sortie lot)))
+                         (metal-agent-lot-sortie lot)
+                         (car (metal-agent-lot-fichiers lot))))
                 (format "Demande : %s\n\n" (metal-agent-lot-demande lot)))
         (insert (propertize
                  (format "%s : %d fait(s)%s%s · %d restant(s) · écoulé %s%s"

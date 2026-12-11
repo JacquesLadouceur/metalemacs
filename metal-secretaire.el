@@ -20,6 +20,7 @@
 ;;     #+TITLE: Assemblee departementale — 8 juin 2026
 ;;     #+DATE: 2026-06-08 13:00
 ;;     #+PRESENTS: Prenom Nom, Prenom Nom, ...   (liste des presences du PV)
+;;     #+VISIO: Prenom Nom, ...                  (presents a distance, sous-ensemble)
 ;;     #+ABSENTS: Prenom Nom, ...                (absent.e.s/excuse.e.s)
 ;;     #+SECRETAIRE: Prenom Nom                  (signature du PV)
 ;;     #+LEXIQUE: Universite Laval, LNG-3108, ...
@@ -31,6 +32,16 @@
 ;;     ** 1. ...
 ;;     * Verbatim               <- insere par 🎙️, en FIN de document
 ;;     ** [00:00:12] Intervenant 1
+;;
+;; PRESENCES
+;; ---------
+;; La liste des membres vit dans un fichier Org a cases a cocher,
+;; presences.org ([X] = present, [ ] = absent, « :: visio » = present a
+;; distance), cherche dans le dossier du .sec puis ses parents (ou designe
+;; par #+PRESENCES: dans le .sec).  A la creation du .sec depuis l'ordre du
+;; jour, #+PRESENTS, #+VISIO et #+ABSENTS sont remplis d'apres cette liste ;
+;; Secrétaire ▼ → Remplir les présences les regenere apres avoir coche les
+;; presences du jour.
 ;;
 ;; L'utilisateur part d'un .sec contenant l'ordre du jour.  La transcription
 ;; ajoute la section « Verbatim » en fin ; la redaction ajoute la section
@@ -456,18 +467,31 @@ Lue dans #+DATE: au format AAAA-MM-JJ."
                   an))))))
 
 (defun metal-secretaire--entete-pv ()
-  "Liste des presences placee en tete du PV, d'apres #+PRESENTS: et #+ABSENTS:."
-  (let ((presents (metal-secretaire--liste-mot-cle "PRESENTS"))
-        (absents (metal-secretaire--liste-mot-cle "ABSENTS")))
-    (concat "Étaient présent.e.s :\n"
-            (if presents (string-join presents ", ") "[à préciser]")
-            "\n\nÉtaient absent.e.s/excusé.e.s :\n"
+  "Liste des presences placee en tete du PV.
+D'apres #+PRESENTS:, #+ABSENTS: et #+VISIO: (presents a distance) : si
+#+VISIO: est rempli, les presents sont repartis entre « En présentiel »
+et « Par visioconférence », comme dans les PV de l'Unite."
+  (let* ((presents (metal-secretaire--liste-mot-cle "PRESENTS"))
+         (visio (metal-secretaire--liste-mot-cle "VISIO"))
+         (sur-place (seq-remove (lambda (n) (member n visio)) presents))
+         (absents (metal-secretaire--liste-mot-cle "ABSENTS")))
+    ;; Structure Org : etiquettes en gras, un paragraphe par ligne de
+    ;; presences, saut de ligne (\\\\) avant les absents, comme dans les PV.
+    (concat "*Étaient présent.e.s :*\n\n"
+            (cond
+             ((null presents) "[à préciser]")
+             ((null visio) (string-join presents ", "))
+             (t (concat
+                 (when sur-place
+                   (format "En présentiel : %s\n\n" (string-join sur-place ", ")))
+                 (format "Par visioconférence : %s" (string-join visio ", ")))))
+            "\n\n*Étaient absent.e.s / excusé.e.s :* \\\\\n"
             (if absents (string-join absents ", ") "[à préciser]")
             "\n\n")))
 
 (defun metal-secretaire--signature-pv ()
   "Signature placee a la fin du PV, d'apres #+SECRETAIRE:, #+LIEU: et #+DATE:."
-  (format "\n%s, secrétaire de séance\n%s, le %s\n"
+  (format "\n%s, secrétaire de séance \\\\\n%s, le %s\n"
           (or (metal-secretaire--mot-cle "SECRETAIRE") "[nom à préciser]")
           (or (metal-secretaire--mot-cle "LIEU") metal-secretaire-lieu)
           (or (metal-secretaire--date-longue) "[date à préciser]")))
@@ -535,6 +559,7 @@ titre de niveau 1 (ou `point-max')."
   :type 'file
   :group 'metal-secretaire)
 
+(defvar metal-secretaire-nom-presences)  ; defini plus bas (liste de presence)
 (declare-function treemacs-get-local-window "treemacs")
 (declare-function treemacs-node-at-point "treemacs")
 (declare-function treemacs--nearest-path "treemacs")
@@ -597,8 +622,9 @@ titre de niveau 1 (ou `point-max')."
 FICHIER est par defaut celui qui est selectionne dans l'explorateur.  Le
 .sec prend le nom de l'ordre du jour et se cree dans le meme dossier,
 avec le titre, la date, l'heure, l'ordre du jour et un lexique (sigles,
-noms des points, signataire).  Restent a remplir : #+PRESENTS,
-#+ABSENTS et #+SECRETAIRE."
+noms des points, signataire).  Si une liste de presence est trouvee
+(voir `metal-secretaire-remplir-presences'), #+PRESENTS, #+VISIO et
+#+ABSENTS en sont remplis ; reste alors #+SECRETAIRE."
   (interactive
    (let ((sel (metal-secretaire--fichier-treemacs)))
      (list (if (metal-secretaire--odj-p sel)
@@ -633,16 +659,320 @@ noms des points, signataire).  Restent a remplir : #+PRESENTS,
                           (string-join (delq nil (list (funcall val 'date)
                                                        (funcall val 'heure)))
                                        " "))
-                  "#+PRESENTS:\n#+ABSENTS:\n#+SECRETAIRE:\n"
+                  "#+PRESENTS:\n#+VISIO:\n#+ABSENTS:\n#+SECRETAIRE:\n"
                   (format "#+LEXIQUE: %s\n" (string-join lexique ", "))
                   "\n* " metal-secretaire-titre-ordre-du-jour "\n"
                   (mapconcat #'identity points "\n") "\n"))
         (find-file sec)
-        (goto-char (point-min))
-        (when (re-search-forward "^#\\+PRESENTS:" nil t)
-          (end-of-line))
-        (message "%s créé : %d points.  Complétez #+PRESENTS, #+ABSENTS et #+SECRETAIRE."
-                 (file-name-nondirectory sec) (length points))))))
+        (let ((membres (and (metal-secretaire--localiser-presences)
+                            (metal-secretaire-remplir-presences))))
+          (when membres (save-buffer))
+          (goto-char (point-min))
+          (when (re-search-forward
+                 (if membres "^#\\+SECRETAIRE:" "^#\\+PRESENTS:") nil t)
+            (end-of-line))
+          (message (if membres
+                       "%s créé : %d points, présences remplies (%d membres).  Complétez #+SECRETAIRE."
+                     "%s créé : %d points.  Aucune liste %s : complétez #+PRESENTS, #+ABSENTS et #+SECRETAIRE.")
+                   (file-name-nondirectory sec) (length points)
+                   (if membres (length membres) metal-secretaire-nom-presences)))))))
+
+;;;; ------------------------------------------------------------------
+;;;; Liste de presence -> #+PRESENTS / #+VISIO / #+ABSENTS
+;;;; ------------------------------------------------------------------
+;;
+;; Fichier de presence (Org) : chaque element a case a cocher est un membre.
+;;     - [X] Lynne Bowker :: visio     -> present, par visioconference
+;;     - [X] Patrick Duffley           -> present, en presentiel
+;;     - [ ] Suzie Beaulieu            -> absent / excuse
+;; L'ordre du fichier est conserve dans les mots-cles du .sec.
+
+(defcustom metal-secretaire-nom-presences "presences.org"
+  "Nom du fichier de presence cherche dans le dossier du .sec et ses parents."
+  :type 'string
+  :group 'metal-secretaire)
+
+(defcustom metal-secretaire-fichier-presences nil
+  "Fichier de presence de repli, utilise si aucun n'est trouve pres du .sec."
+  :type '(choice (const :tag "Aucun" nil) (file :tag "Fichier"))
+  :group 'metal-secretaire)
+
+(defcustom metal-secretaire-motif-visio
+  "\\`\\(?:visio\\|distance\\|à distance\\|en ligne\\|zoom\\|teams\\)"
+  "Regexp reconnaissant, apres « :: », une presence a distance."
+  :type 'regexp
+  :group 'metal-secretaire)
+
+(defun metal-secretaire--localiser-presences ()
+  "Renvoie le fichier de presence du .sec courant, ou nil.
+Ordre : #+PRESENCES: du .sec ; `metal-secretaire-nom-presences' dans le
+dossier du .sec ou un parent ; `metal-secretaire-fichier-presences'."
+  (let* ((dossier (and buffer-file-name (file-name-directory buffer-file-name)))
+         (explicite (let ((v (metal-secretaire--mot-cle "PRESENCES")))
+                      (and v (expand-file-name v dossier))))
+         (racine (and dossier
+                      (locate-dominating-file dossier metal-secretaire-nom-presences))))
+    (when (and explicite (not (file-readable-p explicite)))
+      (user-error "#+PRESENCES: fichier illisible : %s" explicite))
+    (seq-find #'file-readable-p
+              (delq nil
+                    (list explicite
+                          (and racine (expand-file-name
+                                       metal-secretaire-nom-presences racine))
+                          (and metal-secretaire-fichier-presences
+                               (expand-file-name
+                                metal-secretaire-fichier-presences)))))))
+
+(defun metal-secretaire--lire-presences (fichier)
+  "Lit FICHIER ; renvoie une liste de (NOM . ETAT) dans l'ordre du fichier.
+ETAT vaut `present', `visio' ou `absent'."
+  (with-temp-buffer
+    ;; Si la liste est ouverte, on lit le tampon : les cases cochees a la
+    ;; souris comptent meme avant l'enregistrement.
+    (let ((ouvert (find-buffer-visiting fichier)))
+      (if ouvert
+          (insert-buffer-substring-no-properties ouvert)
+        (insert-file-contents fichier)))
+    (goto-char (point-min))
+    (let ((membres '())
+          (case-fold-search t))
+      (while (re-search-forward
+              "^[ \t]*\\(?:[-+]\\|[0-9]+[.)]\\)[ \t]+\\[\\([ xX-]\\)\\][ \t]+\\(.+?\\)[ \t]*$"
+              nil t)
+        (let* ((coche (member (match-string 1) '("X" "x")))
+               (texte (match-string-no-properties 2))
+               (sep (string-match "[ \t]*::\\(?:[ \t]+\\|\\'\\)" texte))
+               (nom (string-trim (if sep (substring texte 0 sep) texte)))
+               (note (string-trim (if sep (substring texte (match-end 0)) ""))))
+          (unless (string-empty-p nom)
+            (push (cons nom
+                        (cond ((not coche) 'absent)
+                              ((string-match-p metal-secretaire-motif-visio note)
+                               'visio)
+                              (t 'present)))
+                  membres))))
+      (nreverse membres))))
+
+(defun metal-secretaire--noms-etat (membres &rest etats)
+  "Noms des MEMBRES dont l'etat est l'un des ETATS, dans l'ordre."
+  (mapcar #'car (seq-filter (lambda (m) (memq (cdr m) etats)) membres)))
+
+;;;###autoload
+(defun metal-secretaire-remplir-presences ()
+  "Remplir #+PRESENTS, #+VISIO et #+ABSENTS du .sec d'apres la liste de presence.
+Les valeurs existantes sont remplacees.  Renvoie la liste des membres lus."
+  (interactive)
+  (metal-secretaire--assert-sec)
+  (let ((fichier (metal-secretaire--localiser-presences)))
+    (unless fichier
+      (user-error "Aucune liste de présence (%s) dans ce dossier ni ses parents"
+                  metal-secretaire-nom-presences))
+    (let* ((membres (metal-secretaire--lire-presences fichier))
+           (presents (metal-secretaire--noms-etat membres 'present 'visio))
+           (visio (metal-secretaire--noms-etat membres 'visio))
+           (absents (metal-secretaire--noms-etat membres 'absent)))
+      (unless membres
+        (user-error "Aucun membre à case à cocher dans %s" fichier))
+      ;; Toujours dans l'ordre PRESENTS, VISIO, ABSENTS, meme dans un .sec
+      ;; plus ancien ou les deux derniers manquaient ou etaient ailleurs.
+      (metal-secretaire--definir-mot-cle "PRESENTS" (string-join presents ", "))
+      (metal-secretaire--placer-mot-cle-apres
+       "VISIO" (string-join visio ", ") "PRESENTS")
+      (metal-secretaire--placer-mot-cle-apres
+       "ABSENTS" (string-join absents ", ") "VISIO")
+      (message "Présences : %d sur place, %d en visio, %d absent·e·s (%s)"
+               (- (length presents) (length visio)) (length visio)
+               (length absents) (abbreviate-file-name fichier))
+      membres)))
+
+;;;###autoload
+(defun metal-secretaire-ouvrir-presences ()
+  "Ouvrir la liste de presence du .sec courant (la creer dans son dossier sinon)."
+  (interactive)
+  (find-file-other-window
+   (or (and (metal-secretaire--buffer-sec-p)
+            (metal-secretaire--localiser-presences))
+       (expand-file-name metal-secretaire-nom-presences
+                         (if buffer-file-name
+                             (file-name-directory buffer-file-name)
+                           default-directory))))
+  ;; Un fichier designe par #+PRESENCES: peut porter un autre nom.
+  (when (derived-mode-p 'org-mode)
+    (metal-secretaire-presences-mode 1)))
+
+;;;; Cases a cocher cliquables dans la liste de presence
+;;
+;; Un clic sur la case ou sur le nom d'un membre coche ou decoche sa case
+;; (`org-toggle-checkbox', qui met aussi a jour le compteur [n/m]).  Un
+;; Alt-clic ajoute ou retire « :: visio » (et coche la case a l'ajout).  La
+;; partie « :: visio » n'est pas cliquable : elle reste modifiable.  Le mode
+;; s'active de lui-meme dans un fichier nomme `metal-secretaire-nom-presences'.
+
+(declare-function org-toggle-checkbox "org-list" (&optional toggle-presence))
+(declare-function org-update-checkbox-count "org-list" (&optional all))
+
+(defvar metal-secretaire--carte-case
+  (let ((carte (make-sparse-keymap)))
+    (define-key carte [mouse-1] #'metal-secretaire-basculer-case-souris)
+    ;; Alt-clic (Option sur Mac) : visio.  Le Ctrl-clic reste au menu
+    ;; contextuel.  M-down-mouse-1 lancerait sinon une selection secondaire.
+    (define-key carte [M-down-mouse-1] #'ignore)
+    (define-key carte [M-mouse-1] #'metal-secretaire-basculer-visio-souris)
+    carte)
+  "Carte posee sur les cases et les noms de la liste de presence.")
+
+(defun metal-secretaire-basculer-case-souris (evenement)
+  "Cocher ou decocher la case du membre clique (EVENEMENT souris)."
+  (interactive "e")
+  (let* ((posn (event-start evenement))
+         (fenetre (posn-window posn))
+         (pos (posn-point posn)))
+    (when (and (windowp fenetre) pos)
+      (with-current-buffer (window-buffer fenetre)
+        (save-excursion
+          (goto-char pos)
+          (org-toggle-checkbox))))))
+
+(defun metal-secretaire--basculer-visio ()
+  "Ajouter ou retirer « visio » dans la note « :: » du membre a la ligne.
+A l'ajout, la case est aussi cochee : une presence a distance est une
+presence.  Les autres notes eventuelles sont conservees."
+  (save-excursion
+    (beginning-of-line)
+    (unless (looking-at "[ \t]*\\(?:[-+]\\|[0-9]+[.)]\\)[ \t]+\\[\\([ xX-]\\)\\]")
+      (user-error "Pas de membre à case à cocher sur cette ligne"))
+    (let* ((case-fold-search t)
+           (coche (member (match-string 1) '("X" "x")))
+           (fin (line-end-position))
+           (sep (save-excursion
+                  (and (re-search-forward "[ \t]*::\\(?:[ \t]+\\|$\\)" fin t)
+                       (cons (match-beginning 0) (match-end 0)))))
+           (note (if sep (buffer-substring-no-properties (cdr sep) fin) "")))
+      (cond
+       ;; Visio present : le retirer (et « :: » si la note devient vide).
+       ((string-match (concat metal-secretaire-motif-visio "[ \t]*,?[ \t]*") note)
+        (let ((reste (string-trim (replace-match "" t t note))))
+          (delete-region (car sep) fin)
+          (goto-char (car sep))
+          (unless (string-empty-p reste)
+            (insert " :: " reste))))
+       ;; Autre note : y ajouter visio en tete.
+       (sep
+        (delete-region (car sep) fin)
+        (goto-char (car sep))
+        (insert " :: visio"
+                (if (string-empty-p (string-trim note)) ""
+                  (concat ", " (string-trim note)))))
+       (t
+        (goto-char fin)
+        (skip-chars-backward " \t")
+        (delete-region (point) fin)
+        (insert " :: visio")))
+      ;; A l'ajout, cocher la case si elle ne l'est pas.
+      (when (and (not coche)
+                 (save-excursion
+                   (beginning-of-line)
+                   (re-search-forward ":: visio" (line-end-position) t)))
+        (beginning-of-line)
+        (org-toggle-checkbox)))))
+
+(defun metal-secretaire-basculer-visio-souris (evenement)
+  "Ajouter ou retirer « :: visio » au membre Alt-clique (EVENEMENT souris)."
+  (interactive "e")
+  (let* ((posn (event-start evenement))
+         (fenetre (posn-window posn))
+         (pos (posn-point posn)))
+    (when (and (windowp fenetre) pos)
+      (with-current-buffer (window-buffer fenetre)
+        (save-excursion
+          (goto-char pos)
+          (metal-secretaire--basculer-visio))))))
+
+;;;###autoload
+(defun metal-presence-reinitialiser ()
+  "Preparer la liste de presence pour une nouvelle seance.
+Decoche toutes les cases et retire les mentions « visio » (les autres
+notes « :: » sont gardees).  Agit sur le tampon courant s'il s'agit d'une
+liste de presence, sinon, depuis un .sec, sur la liste qu'il utilise.
+Les compteurs [n/m] sont mis a jour ; `undo' annule l'operation."
+  (interactive)
+  (let ((tampon
+         (cond
+          ((bound-and-true-p metal-secretaire-presences-mode) (current-buffer))
+          ((metal-secretaire--buffer-sec-p)
+           (let ((f (metal-secretaire--localiser-presences)))
+             (unless f
+               (user-error "Aucune liste de présence (%s) pour ce .sec"
+                           metal-secretaire-nom-presences))
+             (find-file-noselect f)))
+          (t (user-error "Ouvrez la liste de présence ou un .sec")))))
+    (with-current-buffer tampon
+      (unless (derived-mode-p 'org-mode) (org-mode))
+      (when (y-or-n-p (format "Tout décocher et retirer les « visio » dans %s ? "
+                              (buffer-name)))
+        (let ((case-fold-search t)
+              (n 0))
+          (save-excursion
+            (goto-char (point-min))
+            (while (re-search-forward
+                    "^[ \t]*\\(?:[-+]\\|[0-9]+[.)]\\)[ \t]+\\[\\([ xX-]\\)\\]" nil t)
+              (setq n (1+ n))
+              (replace-match " " t t nil 1)
+              ;; Retirer « visio » de la note, et « :: » si elle devient vide.
+              (let ((fin (line-end-position)))
+                (when (re-search-forward "[ \t]*::\\(?:[ \t]+\\|$\\)" fin t)
+                  (let* ((debut (match-beginning 0))
+                         (note (buffer-substring-no-properties (match-end 0) fin)))
+                    (when (string-match (concat metal-secretaire-motif-visio
+                                                "[ \t]*,?[ \t]*")
+                                        note)
+                      (let ((reste (string-trim (replace-match "" t t note))))
+                        (delete-region debut fin)
+                        (goto-char debut)
+                        (unless (string-empty-p reste)
+                          (insert " :: " reste)))))))))
+          (org-update-checkbox-count t)
+          (message "Liste de présence réinitialisée : %d membres décochés." n))))
+    (unless (eq tampon (current-buffer))
+      (pop-to-buffer tampon))))
+
+(defconst metal-secretaire--motif-membre
+  (concat "^[ \t]*\\(?:[-+]\\|[0-9]+[.)]\\)[ \t]+"
+          "\\(\\[[ xX-]\\][ \t]+\\(?:[^:\n]\\|:[^:\n]\\)*?\\)"
+          "[ \t]*\\(?:::\\|$\\)")
+  "Element a case a cocher ; groupe 1 : la case et le nom (sans « :: … »).")
+
+(defconst metal-secretaire--font-lock-presences
+  `((,metal-secretaire--motif-membre
+     1 '(face default
+              mouse-face highlight
+              pointer hand
+              keymap ,metal-secretaire--carte-case
+              help-echo "Clic : présent / absent — Alt-clic : en visio ou non")
+     append))
+  "Mots-cles font-lock rendant cliquables les membres de la liste.")
+
+;;;###autoload
+(define-minor-mode metal-secretaire-presences-mode
+  "Liste de presence : un clic sur la case ou le nom coche ou decoche."
+  :lighter " Présences"
+  (if metal-secretaire-presences-mode
+      (progn
+        (setq-local font-lock-extra-managed-props
+                    (append '(mouse-face pointer keymap help-echo)
+                            font-lock-extra-managed-props))
+        (font-lock-add-keywords nil metal-secretaire--font-lock-presences 'append))
+    (font-lock-remove-keywords nil metal-secretaire--font-lock-presences))
+  (when font-lock-mode (font-lock-flush)))
+
+(defun metal-secretaire--activer-presences ()
+  "Activer `metal-secretaire-presences-mode' dans un fichier de presence."
+  (when (and buffer-file-name
+             (string= (file-name-nondirectory buffer-file-name)
+                      metal-secretaire-nom-presences))
+    (metal-secretaire-presences-mode 1)))
+
+(add-hook 'org-mode-hook #'metal-secretaire--activer-presences)
 
 ;;;; ------------------------------------------------------------------
 ;;;; Detection du fichier audio dans le dossier du .sec
@@ -951,6 +1281,26 @@ Si une section TITRE existe deja, son corps est remplace."
           (forward-line 1))
         (insert (format "#+%s: %s\n" nom valeur))))))
 
+(defun metal-secretaire--placer-mot-cle-apres (nom valeur apres)
+  "Donner VALEUR au mot-cle #+NOM:, place sur la ligne qui suit #+APRES:.
+Toute ligne #+NOM: existante est retiree avant.  Sans #+APRES:, se
+comporte comme `metal-secretaire--definir-mot-cle'."
+  (save-excursion
+    (let ((case-fold-search t))
+      (goto-char (point-min))
+      (if (not (re-search-forward
+                (format "^[ \t]*#\\+%s:" (regexp-quote apres)) nil t))
+          (metal-secretaire--definir-mot-cle nom valeur)
+        (goto-char (point-min))
+        (while (re-search-forward
+                (format "^[ \t]*#\\+%s:.*\n?" (regexp-quote nom)) nil t)
+          (replace-match "" t t))
+        (goto-char (point-min))
+        (re-search-forward (format "^[ \t]*#\\+%s:" (regexp-quote apres)))
+        (forward-line 1)
+        (unless (bolp) (insert "\n"))
+        (insert (format "#+%s: %s\n" nom valeur))))))
+
 (defun metal-secretaire--inserer-verbatim (fichier)
   "Insere le contenu de FICHIER comme section Verbatim du buffer cible."
   (when (and metal-secretaire--buffer-cible
@@ -1182,6 +1532,262 @@ la section ordre du jour ; un PV existant est remplace."
         (forward-line 0)
         (insert bloc "\n"))))
     (when buffer-file-name (save-buffer))))
+
+;;;; ------------------------------------------------------------------
+;;;; PDF du proces-verbal (Quarto + LuaLaTeX), forme des PV de l'Unite
+;;;; ------------------------------------------------------------------
+;;
+;; La section « Procès-verbal » du .sec, une fois revisee, est convertie
+;; d'Org en Markdown (`quarto pandoc'), puis rendue en PDF par `quarto
+;; render' dans un dossier temporaire (a l'abri des _quarto.yml et
+;; _metadata.yml des dossiers de cours).  Mise en page : lettre US, Times
+;; 12 pt, logo en haut a gauche de chaque page, reference a droite, titre
+;; centre en gras souligne, points numerotes en retrait negatif.  Le PDF
+;; est depose a cote du .sec sous le nom BASE-pv.pdf.
+
+(defcustom metal-secretaire-noms-logo-pv '("logo-pv.png" "logo-pv.jpg" "logo-pv.pdf")
+  "Noms du logo cherche dans le dossier du .sec et ses parents (#+LOGO: prime)."
+  :type '(repeat string)
+  :group 'metal-secretaire)
+
+(defcustom metal-secretaire-police-pv
+  (if (memq system-type '(darwin windows-nt)) "Times New Roman" "TeX Gyre Termes")
+  "Police du PDF du proces-verbal (nom systeme, via fontspec).
+Times New Roman sous macOS et Windows ; ailleurs, son clone libre."
+  :type 'string
+  :group 'metal-secretaire)
+
+(defconst metal-secretaire--tampon-pdf "*Secrétaire — PDF*")
+
+(defconst metal-secretaire--filtre-pv-lua
+  "-- Points du PV : « 7. Titre » -> \\pvpoint{7.}{Titre} (numero en retrait).
+function Header(h)
+  if not FORMAT:match('latex') then return nil end
+  local num = ''
+  local c = h.content
+  if #c >= 2 and c[1].t == 'Str' and c[2].t == 'Space'
+     and c[1].text:match('^%d[%d%.]*[%.%)]?$') or
+     (#c >= 2 and c[1].t == 'Str' and c[2].t == 'Space'
+      and c[1].text:match('^%a%)$')) then
+    num = c[1].text
+    local reste = pandoc.List({})
+    for i = 3, #c do reste:insert(c[i]) end
+    c = reste
+  end
+  local cmd = h.level == 1 and '\\\\pvpoint' or '\\\\pvsouspoint'
+  local out = pandoc.List({pandoc.RawInline('latex', cmd .. '{' .. num .. '}{')})
+  out:extend(c)
+  out:insert(pandoc.RawInline('latex', '}'))
+  return pandoc.Plain(out)
+end
+"
+  "Filtre Lua qui met en forme les points numerotes du PV.")
+
+(defun metal-secretaire--entete-tex-pv (logo)
+  "Preambule LaTeX du PV ; LOGO est le nom du fichier logo (ou nil)."
+  (concat
+   "\\usepackage{needspace}\n"
+   "\\newcommand{\\pvpoint}[2]{\\par\\Needspace{4\\baselineskip}\\addvspace{1.4ex}"
+   "\\noindent\\llap{\\makebox[0.75cm][l]{\\bfseries #1}}{\\bfseries #2}\\par\\nopagebreak\\smallskip}\n"
+   "\\newcommand{\\pvsouspoint}[2]{\\par\\Needspace{3\\baselineskip}\\addvspace{1ex}"
+   "\\noindent{\\bfseries #1\\ifx&#1&\\else~\\fi #2}\\par\\nopagebreak\\smallskip}\n"
+   "\\AtBeginDocument{\\pagestyle{empty}\\thispagestyle{empty}}\n"
+   (if logo
+       (concat
+        "\\usepackage{eso-pic}\n"
+        "\\AddToShipoutPictureBG{\\AtPageUpperLeft{\\put(\\LenToUnit{1.75cm},\\LenToUnit{-2.75cm})"
+        "{\\includegraphics[width=6.6cm]{" logo "}}}}\n")
+     "")))
+
+(defun metal-secretaire--latex-echapper (texte)
+  "Echapper les caracteres speciaux LaTeX de TEXTE."
+  (replace-regexp-in-string
+   "[\\\\{}$&#^_%~]"
+   (lambda (c)
+     (pcase c
+       ("\\" "\\textbackslash{}") ("~" "\\textasciitilde{}")
+       ("^" "\\textasciicircum{}") (_ (concat "\\" c))))
+   texte t t))
+
+(defun metal-secretaire--date-heure-longue ()
+  "« 29 juin 2026 à 13h00 » d'apres #+DATE:, ou nil."
+  (let ((jour (metal-secretaire--date-longue))
+        (d (metal-secretaire--mot-cle "DATE")))
+    (when jour
+      (if (and d (string-match "\\([0-9]\\{1,2\\}\\):\\([0-9]\\{2\\}\\)" d))
+          (format "%s à %dh%s" jour (string-to-number (match-string 1 d))
+                  (match-string 2 d))
+        jour))))
+
+(defun metal-secretaire--reference-pv ()
+  "Reference du PV : #+REFERENCE:, sinon tiree du titre (« ULLT (26) 365 »)."
+  (or (metal-secretaire--mot-cle "REFERENCE")
+      (let ((titre (metal-secretaire--titre-document))
+            (case-fold-search nil))
+        (and (string-match "[[:upper:]]\\{2,\\} ([0-9]+) [0-9]+" titre)
+             (match-string 0 titre)))))
+
+(defun metal-secretaire--logo-pv ()
+  "Fichier logo du PV : #+LOGO:, sinon un des `metal-secretaire-noms-logo-pv'."
+  (let ((dossier (file-name-directory buffer-file-name))
+        (explicite (metal-secretaire--mot-cle "LOGO")))
+    (if explicite
+        (let ((f (expand-file-name explicite dossier)))
+          (unless (file-readable-p f) (user-error "#+LOGO: fichier illisible : %s" f))
+          f)
+      (seq-some (lambda (nom)
+                  (let ((racine (locate-dominating-file dossier nom)))
+                    (and racine (expand-file-name nom racine))))
+                metal-secretaire-noms-logo-pv))))
+
+(defun metal-secretaire--format-image (fichier)
+  "Extension reelle de l'image FICHIER (.png, .jpg, .pdf ou .webp), ou nil.
+Lue dans les premiers octets : un fichier telecharge peut porter une
+extension qui ne correspond pas a son contenu."
+  (let ((debut (with-temp-buffer
+                 (set-buffer-multibyte nil)
+                 (insert-file-contents-literally fichier nil 0 12)
+                 (buffer-string))))
+    (cond ((string-prefix-p "\x89PNG" debut) ".png")
+          ((string-prefix-p "\xff\xd8\xff" debut) ".jpg")
+          ((string-prefix-p "%PDF" debut) ".pdf")
+          ((and (string-prefix-p "RIFF" debut)
+                (string= (substring debut 8 (min 12 (length debut))) "WEBP"))
+           ".webp"))))
+
+(defun metal-secretaire--convertir-en-png (source cible)
+  "Convertir l'image SOURCE (WebP…) en PNG CIBLE ; non nil si reussi.
+Outils essayes : sips (macOS), magick (ImageMagick), ffmpeg."
+  (seq-some
+   (lambda (cmd)
+     (and (executable-find (car cmd))
+          (eq 0 (apply #'call-process (car cmd) nil nil nil (cdr cmd)))
+          (file-exists-p cible)))
+   (list (list "sips" "-s" "format" "png" source "--out" cible)
+         (list "magick" source cible)
+         (list "ffmpeg" "-y" "-loglevel" "error" "-i" source cible))))
+
+(defun metal-secretaire--corps-pv-org ()
+  "Corps Org de la section Proces-verbal, titres remontes d'un niveau."
+  (let ((region (metal-secretaire--region-section metal-secretaire-titre-pv)))
+    (unless region
+      (user-error "Aucune section « %s » dans ce .sec" metal-secretaire-titre-pv))
+    (let ((texte (buffer-substring-no-properties (car region) (cdr region))))
+      ;; Retirer la ligne « * Procès-verbal », puis remonter les titres.
+      (setq texte (substring texte (min (length texte)
+                                        (1+ (or (string-search "\n" texte)
+                                                (length texte))))))
+      (replace-regexp-in-string "^\\*\\(\\*+\\)[ \t]" "\\1 " texte t))))
+
+(defun metal-secretaire--qmd-pv (corps-md)
+  "Document Quarto du PV autour de CORPS-MD (Markdown)."
+  (let ((ref (metal-secretaire--reference-pv))
+        (titre (metal-secretaire--titre-document))
+        (date (metal-secretaire--date-heure-longue)))
+    (concat
+     "---\n"
+     "format:\n"
+     "  pdf:\n"
+     "    pdf-engine: lualatex\n"
+     "    documentclass: article\n"
+     "    papersize: letter\n"
+     "    fontsize: 12pt\n"
+     (format "    mainfont: \"%s\"\n" metal-secretaire-police-pv)
+     "    linestretch: 1.1\n"
+     "    lang: fr-CA\n"
+     "    geometry:\n"
+     "      - top=3.1cm\n      - bottom=2cm\n      - left=3.1cm\n      - right=1.9cm\n"
+     "    include-in-header: entete.tex\n"
+     "    filters: [pv.lua]\n"
+     "---\n\n"
+     "```{=latex}\n"
+     (if ref (format "\\begin{flushright}%s\\end{flushright}\n"
+                     (metal-secretaire--latex-echapper ref))
+       "")
+     "\\vspace*{1.5em}\n\\begin{center}\\bfseries\n"
+     "\\underline{" (metal-secretaire--latex-echapper titre) "}\\\\\n"
+     (if date (concat "\\underline{" (metal-secretaire--latex-echapper date) "}\\\\\n") "")
+     "\\underline{Procès-verbal}\n\\end{center}\n\\vspace{2em}\n"
+     "```\n\n"
+     corps-md "\n")))
+
+;;;###autoload
+(defun metal-secretaire-produire-pdf ()
+  "Produire le PDF du proces-verbal du .sec courant (BASE-pv.pdf).
+La section « Procès-verbal » est mise en forme selon les PV de l'Unite :
+logo (fichier logo-pv.png pres du .sec, ou #+LOGO:), reference
+(#+REFERENCE:, sinon tiree du titre), titre, date et heure (#+DATE:)."
+  (interactive)
+  (metal-secretaire--assert-sec)
+  (unless (executable-find "quarto")
+    (user-error "Quarto introuvable : voir l'Assistant MetalEmacs"))
+  (when (buffer-modified-p) (save-buffer))
+  (let ((logo (metal-secretaire--logo-pv)))
+    (when (and logo (not (metal-secretaire--format-image logo)))
+      (user-error "Logo illisible (ni PNG, ni JPEG, ni PDF, ni WebP) : %s" logo)))
+  (let* ((corps-org (metal-secretaire--corps-pv-org))
+         (logo (metal-secretaire--logo-pv))
+         (format-logo (and logo (metal-secretaire--format-image logo)))
+         ;; LaTeX ne lit pas le WebP : il sera converti en PNG.
+         (nom-logo (and logo (concat "logo" (if (equal format-logo ".webp")
+                                                 ".png"
+                                               format-logo))))
+         (dossier (make-temp-file "metal-pv-" t))
+         (pdf-final (expand-file-name
+                     (concat (file-name-base buffer-file-name) "-pv.pdf")
+                     (file-name-directory buffer-file-name)))
+         (tampon (get-buffer-create metal-secretaire--tampon-pdf))
+         (coding-system-for-write 'utf-8)
+         (coding-system-for-read 'utf-8)
+         (default-directory (file-name-as-directory dossier)))
+    (when logo
+      (if (equal format-logo ".webp")
+          (unless (metal-secretaire--convertir-en-png
+                   logo (expand-file-name nom-logo dossier))
+            (user-error "Logo WebP : conversion en PNG impossible (sips, magick ou ffmpeg requis)"))
+        (copy-file logo (expand-file-name nom-logo dossier) t)))
+    (with-temp-file "pv.org"
+      (insert "#+OPTIONS: ^:{}\n\n" corps-org))
+    (with-temp-file "entete.tex" (insert (metal-secretaire--entete-tex-pv nom-logo)))
+    (with-temp-file "pv.lua" (insert metal-secretaire--filtre-pv-lua))
+    (with-current-buffer tampon
+      (let ((inhibit-read-only t)) (erase-buffer)))
+    ;; Org -> Markdown, par le pandoc embarque dans Quarto.
+    (unless (eq 0 (call-process "quarto" nil tampon nil
+                                "pandoc" "pv.org" "-f" "org"
+                                "-t" "markdown-smart" "--wrap=none" "-o" "corps.md"))
+      (display-buffer tampon)
+      (user-error "Conversion Org → Markdown impossible — voir %s"
+                  metal-secretaire--tampon-pdf))
+    ;; Construire le qmd DANS le tampon .sec (titre, date, reference).
+    (let ((qmd (metal-secretaire--qmd-pv
+                (with-temp-buffer
+                  (insert-file-contents "corps.md")
+                  (buffer-string)))))
+      (with-temp-file "pv.qmd" (insert qmd)))
+    (message "Production du PDF du procès-verbal…")
+    (make-process
+     :name "metal-secretaire-pdf"
+     :buffer tampon
+     :command '("quarto" "render" "pv.qmd" "--to" "pdf")
+     :sentinel
+     (lambda (proc _evenement)
+       (when (memq (process-status proc) '(exit signal))
+         (let ((pdf (expand-file-name "pv.pdf" dossier)))
+           (if (and (zerop (process-exit-status proc)) (file-exists-p pdf))
+               (progn
+                 (copy-file pdf pdf-final t)
+                 (ignore-errors (delete-directory dossier t))
+                 ;; Recharger un PDF deja ouvert, sinon l'ouvrir.
+                 (let ((ouvert (find-buffer-visiting pdf-final)))
+                   (if ouvert
+                       (with-current-buffer ouvert (revert-buffer t t))
+                     (find-file-other-window pdf-final)))
+                 (message "PDF du procès-verbal : %s"
+                          (abbreviate-file-name pdf-final)))
+             (display-buffer tampon)
+             (message "Échec de la production du PDF — voir %s (fichiers : %s)"
+                      metal-secretaire--tampon-pdf dossier))))))))
 
 ;;;; ------------------------------------------------------------------
 ;;;; Re-etiquetage des intervenants
@@ -1446,10 +2052,15 @@ Memes emplacements de clic que les boutons de metal-agent."
         (entrees
          (append
           '(("Importer l'ordre du jour…" . metal-secretaire-creer-depuis-odj)
+            ("Remplir les présences" . metal-secretaire-remplir-presences)
+            ("Ouvrir la liste de présence" . metal-secretaire-ouvrir-presences)
+            ("Réinitialiser la liste de présence" . metal-presence-reinitialiser)
+            ("--")
             ("Ouvrir l'enregistreur" . metal-secretaire-enregistrer)
             ("Transcrire l'audio" . metal-secretaire-transcrire)
             ("Nommer les intervenants…" . metal-secretaire-intervenants)
             ("Rédiger le procès-verbal" . metal-secretaire-rediger-pv)
+            ("Produire le PDF du procès-verbal" . metal-secretaire-produire-pdf)
             ("--")
             ("Modèle de transcription…" . metal-secretaire-choisir-modele)
             ("Aide" . metal-secretaire-aide))
