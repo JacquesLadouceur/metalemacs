@@ -298,6 +298,11 @@ Retourne nil si le fichier ne peut pas être parsé."
                                           (or (cdr (assoc "EXECUTION" meta)) "")))
                                         "agentique")
                              'agentique)
+                ;; #+LOT_MODELE: t → le traitement en lot transmet à
+                ;; l'agent le document ouvert au lancement, comme modèle
+                ;; de sortie (front matter, format) : voir `metal-agent-lot'.
+                :lot-modele (metal-agent--parser-bool
+                             (or (cdr (assoc "LOT_MODELE" meta)) "f"))
                 :origine (or origine 'personnel)
                 :chemin chemin)))
     (error

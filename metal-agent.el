@@ -4026,6 +4026,8 @@ au-delà, un agent qui ne lit pas son prompt sur stdin (agy) échoue.")
   profil options libres provider
   courant             ; chemin du fichier en cours, ou nil
   debut-courant       ; float-time du début du fichier en cours
+  reponses            ; table : chemin -> réponse de l'utilisateur à une question
+  modele modele-nom   ; document modèle (profil #+LOT_MODELE) : texte, nom
   debut               ; float-time du début du lot
   fin                 ; float-time de la fin du lot, ou nil
   arret               ; non-nil quand l'arrêt est demandé
@@ -4277,6 +4279,20 @@ sortie par entrée (« cours1.org → cours1.qmd »)."
 
 ;;; --- Commandes ----------------------------------------------------------
 
+(defun metal-agent-lot--modele-format (texte)
+  "Premier format déclaré sous « format: » dans la front matter de TEXTE."
+  (when (string-match "^format:[ \t]*\\(?:\n[ \t]+\\([[:alnum:]-]+\\):\\|[ \t]*\\([[:alnum:]-]+\\)\\)"
+                      texte)
+    (or (match-string 1 texte) (match-string 2 texte))))
+
+(defun metal-agent-lot--libelle-modele (nom texte)
+  (let ((fmt (metal-agent-lot--modele-format texte)))
+    (format "%s%s" nom
+            (pcase fmt
+              ('nil "")
+              ((or "beamer" "revealjs" "pptx") (format " (présentation, %s)" fmt))
+              (_ (format " (document, %s)" fmt))))))
+
 (defun metal-agent-lot--en-cours-p ()
   "Non-nil si un lot est en cours de traitement."
   (and metal-agent-lot--actif
@@ -4300,7 +4316,15 @@ progression s'affiche dans le tampon *Lot agent*."
     (user-error "Une requête agent est en cours ; attendez sa fin"))
   (unless metal-agent-provider
     (user-error "Aucun agent sélectionné — voir l'Assistant MetalEmacs"))
-  (let* ((base (file-name-as-directory
+  (when (and (metal-agent--profil-prop :lot-modele)
+             (not buffer-file-name))
+    (user-error "Le profil « %s » prend pour modèle le document ouvert : lancez le lot depuis la barre de ce document"
+                (metal-agent--profil-prop :nom)))
+  (let* ((modele-nom (and (metal-agent--profil-prop :lot-modele)
+                          (file-name-nondirectory buffer-file-name)))
+         (modele (and modele-nom
+                      (buffer-substring-no-properties (point-min) (point-max))))
+         (base (file-name-as-directory
                 (expand-file-name (or (metal-agent-lot--dossier-treemacs)
                                       default-directory))))
          (consigne (string-trim
@@ -4335,6 +4359,11 @@ progression s'affiche dans le tampon *Lot agent*."
         (pcase (car (read-multiple-choice
                      (concat (metal-agent-lot--resume dossier motif sortie
                                                       fichiers)
+                             (if modele-nom
+                                 (concat "\nModèle  : "
+                                         (metal-agent-lot--libelle-modele
+                                          modele-nom modele))
+                               "")
                              "\n")
                      (append (when fichiers '((?l "lancer")))
                              '((?d "dossier") (?m "motif") (?s "sortie"))
@@ -4381,6 +4410,8 @@ progression s'affiche dans le tampon *Lot agent*."
                  :sortie sortie :journal journal
                  :fichiers fichiers
                  :etats (make-hash-table :test 'equal)
+                 :reponses (make-hash-table :test 'equal)
+                 :modele modele :modele-nom modele-nom
                  :profil metal-agent-profil-actif
                  :options (copy-sequence metal-agent--options-actives)
                  :libres metal-agent--instructions-libres
@@ -4468,6 +4499,23 @@ Cherchés dans le préambule, la section [Tâche] et les options cochées."
             (setq pos (match-end 0))))))
     (nreverse noms)))
 
+(defconst metal-agent-lot--consigne-question
+  "Question en cas d'ambiguïté : si une information indispensable manque
+pour ce fichier (ni la consigne ni le profil ne la donnent, et une
+supposition risquerait de rendre le résultat faux), ne produis PAS le
+résultat.  Rends seulement, à la place du résultat, une ligne unique
+« QUESTION : … » qui énonce les choix possibles.  Formule-la de façon
+générale, sans nommer le fichier, pour qu'une même réponse puisse
+valoir pour d'autres fichiers dans la même situation.  N'en pose pas
+si tu peux trancher avec certitude."
+  "Consigne ajoutée à chaque appel d'un lot : l'agent peut poser une question.
+Emacs regroupe les questions identiques à la fin du lot, les pose une
+seule fois et relance les fichiers concernés avec la réponse.")
+
+(defconst metal-agent-lot--regexp-question
+  "\\`[ \t\n]*QUESTION[ \t]*:[ \t]*\\(.+?\\)[ \t\n]*\\'"
+  "Réponse de l'agent qui pose une question au lieu de rendre un résultat.")
+
 (defun metal-agent-lot--demande-effective (lot fichier)
   "Consigne de LOT recadrée pour FICHIER seul.
 La consigne parle souvent du lot entier (« pour chaque fichier »,
@@ -4505,7 +4553,21 @@ dans un fichier .%s.\n"
                  ext (downcase ext))
        "")
      (format "\nConsigne d'origine, à appliquer à ce seul fichier :\n%s"
-             consigne))))
+             consigne)
+     (if-let* ((modele (metal-agent-lot-modele lot)))
+         (format "\n\nDocument modèle « %s », ouvert par l'utilisateur au
+lancement du lot ; il fixe la forme du résultat comme le prévoit le
+profil (ne le recopie pas tel quel) :
+<<<MODELE
+%s
+MODELE>>>\n"
+                 (metal-agent-lot-modele-nom lot) modele)
+       "")
+     (if-let* ((reponse (gethash fichier (metal-agent-lot-reponses lot))))
+         (format "\n\nTu as posé une question pour ce fichier ; réponse de
+l'utilisateur : %s\nNe repose pas la question : produis le résultat.\n"
+                 reponse)
+       (format "\n\n%s" metal-agent-lot--consigne-question)))))
 
 (defun metal-agent-lot--prompt (demande contenu)
   "Prompt pour un fichier du lot : DEMANDE appliquée à CONTENU.
@@ -4552,6 +4614,37 @@ Contenu du fichier :
        contenu
        metal-agent--marqueur-fin))))
 
+(defun metal-agent-lot--poser-questions (lot)
+  "Poser les questions de l'agent restées en suspens dans LOT.
+Les questions identiques sont regroupées et posées une seule fois ; la
+réponse vaut pour tous les fichiers qui l'ont posée, remis en attente.
+Une réponse vide laisse ces fichiers en suspens.  Retourne non-nil si
+au moins un fichier a été remis en attente."
+  (let ((groupes nil) (relance nil))
+    (dolist (f (metal-agent-lot-fichiers lot))
+      (let ((e (metal-agent-lot--etat lot f)))
+        (when (eq (plist-get e :etat) 'question)
+          (let ((g (assoc (plist-get e :note) groupes)))
+            (if g (setcdr g (append (cdr g) (list f)))
+              (push (list (plist-get e :note) f) groupes))))))
+    (when groupes
+      (pop-to-buffer (metal-agent-lot--tampon))
+      (metal-agent-lot--rafraichir)
+      (dolist (g (nreverse groupes))
+        (let* ((fichiers (cdr g))
+               (noms (mapconcat #'file-name-nondirectory fichiers ", "))
+               (reponse
+                (string-trim
+                 (read-string
+                  (format "%s L'agent demande (%s) :\n%s\nRéponse (vide = laisser en suspens) : "
+                          (metal-agent--picto "❓") noms (car g))))))
+          (unless (string-empty-p reponse)
+            (dolist (f fichiers)
+              (puthash f reponse (metal-agent-lot-reponses lot))
+              (metal-agent-lot--marquer lot f :etat 'attente))
+            (setq relance t)))))
+    relance))
+
 (defun metal-agent-lot--suivant ()
   "Lancer l'agent sur le prochain fichier en attente, ou terminer le lot."
   (let* ((lot metal-agent-lot--actif)
@@ -4559,6 +4652,10 @@ Contenu du fichier :
                        (metal-agent-lot--prochain lot))))
     (cond
      ((null lot) nil)
+     ((and (null fichier)
+           (not (metal-agent-lot-arret lot))
+           (metal-agent-lot--poser-questions lot))
+      (metal-agent-lot--suivant))
      ((null fichier) (metal-agent-lot--terminer))
      (t
       (let* ((deja-ouvert (get-file-buffer fichier))
@@ -4655,7 +4752,8 @@ correspond à l'extension de SORTIE ; sinon retourne TEXTE entier."
 
 (defun metal-agent-lot--recevoir (lot fichier code raw contenu)
   "Traiter la réponse RAW de l'agent pour FICHIER."
-  (let ((resultat
+  (let ((question nil)
+        (resultat
          (and (= code 0)
               (let ((metal-agent--last-original contenu))
                 (metal-agent-lot--avec-contexte lot
@@ -4667,6 +4765,20 @@ correspond à l'extension de SORTIE ; sinon retourne TEXTE entier."
        (if (metal-agent--erreur-auth-p raw)
            "agent non authentifié"
          (format "erreur de l'agent (code %d)" code))))
+     ((setq question
+            (let ((case-fold-search nil))
+              (cond
+               ((and resultat
+                     (string-match metal-agent-lot--regexp-question resultat))
+                (match-string 1 resultat))
+               ;; Question rendue hors des marqueurs.
+               ((and (null resultat)
+                     (string-match "^[ \t]*QUESTION[ \t]*:[ \t]*\\(.+\\)$" raw))
+                (match-string 1 raw)))))
+      (metal-agent-lot--marquer
+       lot fichier :etat 'question
+       :note (string-trim (replace-regexp-in-string "[ \t\n]+" " " question))
+       :duree (- (float-time) (metal-agent-lot-debut-courant lot))))
      ((null resultat)
       (metal-agent-lot--echec
        lot fichier
@@ -4731,11 +4843,15 @@ correspond à l'extension de SORTIE ; sinon retourne TEXTE entier."
             (metal-agent-lot-fin lot) (float-time))
       (metal-agent-lot--rafraichir)
       (let ((c (metal-agent-lot--compter lot)))
-        (message "%s Lot %s : %d traité(s), %d échec(s), %d restant(s)."
+        (message "%s Lot %s : %d traité(s), %d échec(s), %d restant(s)%s."
                  (metal-agent--picto "📚")
                  (if (metal-agent-lot-arret lot) "arrêté" "terminé")
                  (plist-get c :fait) (plist-get c :echec)
-                 (plist-get c :attente))))))
+                 (plist-get c :attente)
+                 (if (> (plist-get c :question) 0)
+                     (format ", %d en suspens (question sans réponse)"
+                             (plist-get c :question))
+                   ""))))))
 
 ;;; --- Tampon de suivi ---------------------------------------------------
 
@@ -4795,7 +4911,7 @@ défaut le dossier des sorties."
 
 (defun metal-agent-lot--compter (lot)
   "Décompte des états de LOT, en plist."
-  (let ((c (list :fait 0 :echec 0 :attente 0 :deja 0 :en-cours 0)))
+  (let ((c (list :fait 0 :echec 0 :attente 0 :deja 0 :en-cours 0 :question 0)))
     (maphash (lambda (_f e)
                (let ((k (intern (format ":%s" (plist-get e :etat)))))
                  (setq c (plist-put c k (1+ (or (plist-get c k) 0))))))
@@ -4843,6 +4959,12 @@ défaut le dossier des sorties."
                         (metal-agent-lot--libelle-sortie
                          (metal-agent-lot-sortie lot)
                          (car (metal-agent-lot-fichiers lot))))
+                (if (metal-agent-lot-modele-nom lot)
+                    (format "Modèle  : %s\n"
+                            (metal-agent-lot--libelle-modele
+                             (metal-agent-lot-modele-nom lot)
+                             (metal-agent-lot-modele lot)))
+                  "")
                 (format "Demande : %s\n\n" (metal-agent-lot-demande lot)))
         (insert (propertize
                  (format "%s : %d fait(s)%s%s · %d restant(s) · écoulé %s%s"
@@ -4879,6 +5001,7 @@ défaut le dossier des sorties."
                ('echec (propertize "  ✗ " 'face 'error))
                ('en-cours (propertize "  » " 'face 'warning))
                ('deja (propertize "  = " 'face 'shadow))
+               ('question (propertize "  ? " 'face 'warning))
                (_ (propertize "  · " 'face 'shadow)))
              (propertize (string-pad nom (+ 2 largeur))
                          'face (if (memq etat '(attente deja)) 'shadow 'default))
@@ -4895,6 +5018,9 @@ défaut le dossier des sorties."
                                              (metal-agent-lot-debut-courant
                                               lot))))))
                ('deja (propertize "déjà traité" 'face 'shadow))
+               ('question (propertize (concat "question : "
+                                              (or (plist-get e :note) ""))
+                                      'face 'warning))
                (_ ""))
              "\n")
             (put-text-property debut (point) 'metal-agent-lot-fichier f)))
@@ -4903,8 +5029,10 @@ défaut le dossier des sorties."
                  (if (metal-agent-lot-fin lot)
                      (concat "o : ouvrir la sortie   RET : ouvrir le fichier   "
                              "b : sortie brute de l'agent   q : fermer"
-                             (if (> (+ restants (plist-get c :echec)) 0)
-                                 "\nRelancer le même lot reprend les fichiers restants et en échec."
+                             (if (> (+ restants (plist-get c :echec)
+                                       (plist-get c :question))
+                                    0)
+                                 "\nRelancer le même lot reprend les fichiers restants, en échec ou en suspens."
                                ""))
                    (concat "a : arrêter   o : ouvrir la sortie   RET : ouvrir le fichier   "
                            "b : sortie brute de l'agent   q : masquer"))

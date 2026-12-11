@@ -1352,6 +1352,37 @@ par `quit-restore-window', qui retire la fenêtre au lieu de la recycler."
 
 (global-tab-line-mode)
 
+;; --- Filet de sécurité : tampons créés sans major-mode ------------------
+;;
+;; `global-tab-line-mode' est un mode globalisé : il n'agit que lorsqu'un
+;; major-mode s'installe dans un tampon (after-change-major-mode-hook).
+;; Un tampon créé par `get-buffer-create' et affiché tel quel — sortie
+;; d'un processus comme *Quarto Render*, *Async Shell Command*… — reste
+;; en fundamental-mode sans qu'aucun mode n'ait été « lancé » : il échappe
+;; donc à la tab-line et n'a pas de × de fermeture.
+;;
+;; On complète au moment de l'AFFICHAGE : chaque fois qu'une fenêtre
+;; change de tampon, un tampon visible dépourvu de tab-line la reçoit.
+;; Mêmes exclusions que `tab-line-mode--turn-on' (minibuffer, tampons
+;; internes à espace initiale), plus :
+;;   - rien si `global-tab-line-mode' est coupé (frame de révision Ediff,
+;;     cf. metal-revision.el, qui le coupe exprès puis le rétablit) ;
+;;   - rien si le tampon gère lui-même `tab-line-format' (valeur locale
+;;     posée exprès, ex. nil dans les tampons de révision).
+(defun metal/tab-line-assurer (&optional frame)
+  "Donner une tab-line aux tampons affichés dans FRAME qui n'en ont pas."
+  (when (bound-and-true-p global-tab-line-mode)
+    (dolist (win (window-list (if (framep frame) frame (selected-frame))
+                              'no-minibuffer))
+      (with-current-buffer (window-buffer win)
+        (unless (or (bound-and-true-p tab-line-mode)
+                    (minibufferp)
+                    (string-prefix-p " " (buffer-name))
+                    (local-variable-p 'tab-line-format))
+          (tab-line-mode 1))))))
+
+(add-hook 'window-buffer-change-functions #'metal/tab-line-assurer)
+
 
 ;; Fin Onglets
 
