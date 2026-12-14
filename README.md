@@ -48,90 +48,58 @@ Quelle que soit la plateforme, MetalEmacs nécessite :
 > [!IMPORTANT]
 > **Laisser l'Assistant installer les outils qu'il gère.** Un outil déjà installé par une autre voie — site de l'éditeur, `winget`, Chocolatey — ne se trouve pas à l'emplacement attendu par l'Assistant. Bien que celui-ci le *détecte* et l'affiche comme installé, il ne retrouve pas ensuite les composants nécessaires. Le cas se pose surtout sous Windows avec **MSYS2** et **Quarto**.
 >
-> Cet avertissement ne vise pas Emacs ni Git : ce sont des prérequis à installer avant MetalEmacs, par les commandes ci-dessous.
-
-> [!NOTE]
-> **Si `.emacs.d` existe déjà**, le clonage échouera. Sauvegarder puis supprimer le répertoire existant avant de continuer :
-> ```bash
-> mv ~/.emacs.d ~/.emacs.d.bak      # Windows : Rename-Item $HOME\.emacs.d .emacs.d.bak
-> ```
+> Cet avertissement ne vise pas Emacs ni Git : ce sont des prérequis, que le script d'installation pose lui-même.
 
 ## Installation
+
+Un script prépare le système, installe les prérequis et Emacs, puis clone MetalEmacs dans `.emacs.d`. Il suffit de copier une seule commande. On peut relancer le script sans risque pour compléter ou réparer une installation. Un `.emacs.d` déjà présent est renommé en `.emacs.d.sauvegarde-<date>`, jamais écrasé.
+
+Une fois le script terminé :
+
+1. Lancer Emacs. Le premier démarrage télécharge les paquets et prend 5 à 15 minutes.
+2. Ouvrir l'**Assistant** et installer les outils dont vous aurez besoin : Miniconda (Python), SWI-Prolog, Quarto, pdf-tools et le serveur epdfinfo (annotation de PDF), agents IA, etc.
 
 ### macOS
 
 > [!NOTE]
 > Sur macOS, la touche `Option` correspond à `M` dans Emacs (par exemple `M-x` = `Option-x`).
 
-1. Dans le Terminal, installer Homebrew :
+Dans le Terminal :
 
-   ```bash
-   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-   ```
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/JacquesLadouceur/metalemacs/main/install.sh)"
+```
 
-   - Accepter d'installer les **outils de ligne de commande Xcode**.
-   - À la fin, suivre les instructions affichées (section *Next steps*) pour ajouter Homebrew au `PATH`, puis **fermer et rouvrir** le Terminal.
+Le script installe Homebrew (avec les outils de ligne de commande Xcode), l'ajoute au `PATH`, installe Emacs (`emacs-plus-app`) et clone MetalEmacs. Le mot de passe administrateur est demandé une fois, pour Homebrew.
 
-2. Installer Emacs :
+> [!WARNING]
+> Utiliser la commande telle quelle, et non la forme `curl … | bash` : l'installateur de Homebrew a besoin du clavier.
 
-   ```bash
-   brew tap d12frosted/emacs-plus
-   brew install --cask emacs-plus-app
-   ```
-
-   > [!TIP]
-   > Depuis Homebrew 6.0, les dépôts non officiels doivent être approuvés. Si l'installation signale un *untrusted tap*, exécuter `brew trust d12frosted/emacs-plus` puis reprendre la commande.
-
-3. Cloner MetalEmacs :
-
-   ```bash
-   git clone https://github.com/JacquesLadouceur/metalemacs.git ~/.emacs.d
-   ```
-
-4. Lancer Emacs (premier démarrage : 5 à 15 minutes pour le téléchargement des paquets).
-
-5. Une fois le démarrage terminé, ouvrir l'**Assistant** et installer les outils dont vous aurez besoin :
-   - Miniconda (pour la programmation en Python)
-   - SWI-Prolog
-   - Poppler, pdf-tools et serveur epdfinfo (pour l'annotation de documents PDF)
-   - etc.
+Si un `Emacs.app` installé par une autre voie se trouve déjà dans `/Applications`, le script s'arrête : mettez-le à la corbeille, puis relancez la commande.
 
 ### Windows
 
 > [!NOTE]
 > Sur Windows, la touche `Alt` correspond à `M` dans Emacs (par exemple `M-x` = `Alt-x`).
 
-1. Ouvrir PowerShell et exécuter ces commandes une à la fois :
+Ouvrir PowerShell **normalement**, et non « en tant qu'administrateur », puis exécuter :
 
-   ```powershell
-   winget install -e --id GNU.Emacs --source winget --force
-   winget install -e --id Git.Git
-   [Environment]::SetEnvironmentVariable('HOME', $env:USERPROFILE, 'User')
-   ```
+```powershell
+irm https://raw.githubusercontent.com/JacquesLadouceur/metalemacs/main/install.ps1 | iex
+```
 
-2. **Fermer et rouvrir PowerShell**, puis cloner MetalEmacs :
+Le script définit la variable `HOME`, autorise l'exécution des scripts locaux pour votre compte, puis installe [Scoop](https://scoop.sh), 7zip, Git et Emacs, et clone MetalEmacs. Aucun droit d'administrateur n'est requis.
 
-   ```powershell
-   git clone https://github.com/JacquesLadouceur/metalemacs.git $HOME\.emacs.d
-   ```
-
-3. Démarrer Emacs (premier démarrage : 5 à 15 minutes).
-
-4. Une fois le démarrage terminé, ouvrir l'**Assistant** et installer les outils dont vous avez besoin :
-   - Scoop — gestionnaire de paquets, prérequis de tout le reste
-   - Miniconda (pour la programmation en Python)
-   - SWI-Prolog
-   - MSYS2 et serveur epdfinfo (pour l'annotation de documents PDF)
-   - etc.
-
-> [!NOTE]
-> Pendant l'installation de **MSYS2**, MetalEmacs procède à son premier démarrage, qui crée le trousseau de signatures de `pacman`. L'opération prend une à deux minutes sans qu'aucune fenêtre ne s'ouvre : c'est normal, il ne faut pas l'interrompre. La console de l'Assistant indique quand elle est terminée.
+Fermer ensuite PowerShell, puis lancer Emacs depuis **menu Démarrer → Scoop Apps → Emacs**.
 
 > [!TIP]
-> **Si `winget` répond que le paquet est déjà installé** alors qu'Emacs a été désinstallé, c'est qu'une entrée de désinstallation est restée dans le registre. Le plus simple est de forcer l'installation :
+> **Un Emacs installé auparavant par `winget`** reste sur le poste, et le menu Démarrer peut lancer le mauvais. Le script le signale ; pour le retirer :
 > ```powershell
-> winget install -e --id GNU.Emacs --force
+> winget uninstall GNU.Emacs
 > ```
+
+> [!NOTE]
+> Pendant l'installation de **MSYS2** depuis l'Assistant, MetalEmacs procède à son premier démarrage, qui crée le trousseau de signatures de `pacman`. L'opération prend une à deux minutes sans qu'aucune fenêtre ne s'ouvre : c'est normal, il ne faut pas l'interrompre. La console de l'Assistant indique quand elle est terminée.
 
 ### ChromeOS / Linux
 
@@ -144,51 +112,75 @@ Quelle que soit la plateforme, MetalEmacs nécessite :
      - cocher *Traiter les touches de la rangée supérieure comme touches de fonction* (sinon F1–F12 nécessitent la touche Lanceur)
      - remapper *Lanceur* sur *Ctrl* (recommandé pour Emacs)
 
-2. Ouvrir le Terminal et vérifier la version de la distribution :
+2. Dans le Terminal :
 
    ```bash
-   cat /etc/debian_version    # ou : lsb_release -ds
+   bash -c "$(curl -fsSL https://raw.githubusercontent.com/JacquesLadouceur/metalemacs/main/install.sh)"
    ```
 
-3. Installer les prérequis. **Choisir la commande selon le résultat obtenu** :
+   Le script met le système à jour et installe Emacs, Git, les polices et les outils de compilation de pdf-tools. Sous Debian 12, il passe par les *backports*, puisque le dépôt principal n'offre qu'Emacs 28. Il clone ensuite MetalEmacs. Le mot de passe est demandé par `sudo`.
 
-   - **Debian 12 (Bookworm)** — Emacs 28 seulement dans le dépôt principal, les *backports* sont donc requis :
-     ```bash
-     sudo apt update && sudo apt upgrade -y
-     echo "deb http://deb.debian.org/debian bookworm-backports main" \
-         | sudo tee /etc/apt/sources.list.d/backports.list
-     sudo apt update
-     sudo apt install -y -t bookworm-backports emacs
-     sudo apt install -y git curl fonts-noto fonts-firacode fonts-hack \
-         build-essential libpng-dev zlib1g-dev \
-         libpoppler-glib-dev libpoppler-private-dev
-     ```
+   Seules Debian et Ubuntu sont prises en charge. Il faut Emacs 29 ou plus récent : sous Ubuntu 22.04, passer à 24.04 ou installer Emacs par `sudo snap install emacs --classic`.
 
-   - **Debian 13 (Trixie) ou Ubuntu 24.04+** — Emacs 30 est dans le dépôt principal, aucun *backport* nécessaire :
-     ```bash
-     sudo apt update && sudo apt upgrade -y
-     sudo apt install -y emacs git curl fonts-noto fonts-firacode fonts-hack \
-         build-essential libpng-dev zlib1g-dev \
-         libpoppler-glib-dev libpoppler-private-dev
-     ```
+3. Lancer Emacs depuis le lanceur d'applications.
 
-   Vérifier ensuite que la version installée est bien 29 ou plus récente :
+### Installation manuelle
 
-   ```bash
-   emacs --version | head -1
-   ```
+<details>
+<summary>Les mêmes étapes, commande par commande</summary>
 
-4. Cloner MetalEmacs :
+Si `.emacs.d` existe déjà, le renommer d'abord :
 
-   ```bash
-   git clone https://github.com/JacquesLadouceur/metalemacs.git ~/.emacs.d
-   ```
+```bash
+mv ~/.emacs.d ~/.emacs.d.bak      # Windows : Rename-Item $HOME\.emacs.d .emacs.d.bak
+```
 
-5. Lancer Emacs depuis le lanceur d'applications.
+**macOS**
 
-6. Une fois le démarrage terminé, ouvrir l'**Assistant** et installer :
-   - Poppler (si disponible)
-   - pdf-tools
+```bash
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+# Suivre les instructions « Next steps » pour ajouter Homebrew au PATH,
+# puis fermer et rouvrir le Terminal.
+brew tap d12frosted/emacs-plus
+brew trust d12frosted/emacs-plus    # Homebrew 6.0+ (dépôts non officiels)
+brew install --cask emacs-plus-app
+git clone https://github.com/JacquesLadouceur/metalemacs.git ~/.emacs.d
+```
+
+**Windows** (PowerShell ouvert normalement)
+
+```powershell
+Set-ExecutionPolicy RemoteSigned -Scope CurrentUser
+[Environment]::SetEnvironmentVariable('HOME', $env:USERPROFILE, 'User')
+[Environment]::SetEnvironmentVariable('SCOOP', "$env:USERPROFILE\scoop", 'User')
+$env:SCOOP = "$env:USERPROFILE\scoop"
+irm get.scoop.sh | iex
+scoop install 7zip git
+scoop bucket add extras
+scoop install extras/emacs
+git clone https://github.com/JacquesLadouceur/metalemacs.git $env:USERPROFILE\.emacs.d
+```
+
+**Debian 13 (Trixie) ou Ubuntu 24.04+**
+
+```bash
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y emacs git curl fonts-noto fonts-firacode fonts-hack \
+    build-essential libpng-dev zlib1g-dev \
+    libpoppler-glib-dev libpoppler-private-dev
+git clone https://github.com/JacquesLadouceur/metalemacs.git ~/.emacs.d
+```
+
+**Debian 12 (Bookworm)** : même chose, mais Emacs vient des *backports* :
+
+```bash
+echo "deb http://deb.debian.org/debian bookworm-backports main" \
+    | sudo tee /etc/apt/sources.list.d/backports.list
+sudo apt update
+sudo apt install -y -t bookworm-backports emacs
+```
+
+</details>
 
 ### L'Assistant d'installation
 
@@ -238,6 +230,35 @@ git pull
 ```
 
 Redémarrer ensuite Emacs ; les nouveaux paquets seront téléchargés automatiquement au besoin.
+
+## Désinstallation
+
+Un script retire tout ce que l'installation et l'Assistant ont posé. Il procède par étapes, chacune confirmée séparément :
+
+1. **MetalEmacs** : `.emacs.d` est supprimé, après archivage de vos fichiers personnels qui s'y trouvent (corbeille, notes, calendriers, préférences) dans `Documents/MetalEmacs`. Les lignes ajoutées aux fichiers du shell sont retirées.
+2. **Outils de l'Assistant** : Miniconda, Quarto, SWI-Prolog, Poppler, MSYS2, MiKTeX, Node.js, outils des agents IA, etc.
+3. **Comptes des agents IA** (`.claude`, `.codex`…) : réponse « non » par défaut, car cette étape déconnecte les agents même pour un usage hors de MetalEmacs.
+4. **Emacs** et les prérequis posés par le script d'installation.
+5. **Homebrew** ou **Scoop** : seulement sur demande explicite, car leur retrait emporte tous les logiciels qu'ils gèrent.
+
+Le dossier `Documents/MetalEmacs` (signets, profils personnels) n'est jamais touché. Fermer Emacs avant de lancer le script.
+
+**macOS / Linux** :
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/JacquesLadouceur/metalemacs/main/uninstall.sh)"
+```
+
+**Windows** (PowerShell ouvert normalement) :
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/JacquesLadouceur/metalemacs/main/uninstall.ps1)))
+```
+
+Pour tout retirer sans questions jusqu'à l'étape 4, ajouter `desinstaller --tout` à la fin de la commande macOS/Linux, ou `-Tout` à la fin de la commande Windows. Pour inclure aussi Homebrew ou Scoop, ajouter de plus `--avec-gestionnaire` ou `-AvecGestionnaire`.
+
+> [!WARNING]
+> Ne pas lancer la copie locale `~/.emacs.d/uninstall.sh` : le script supprime `.emacs.d` pendant qu'il s'exécute. Toujours passer par la commande ci-dessus.
 
 ## Modules
 
