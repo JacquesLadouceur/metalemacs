@@ -2,6 +2,12 @@
 
 **MetalEmacs** est une distribution Emacs personnalisée et multiplateforme, conçue à l'origine pour les étudiants de mes cours en traitement automatique du langage (TAL) à l'Université Laval. *Metal* est l'acronyme de **M**on **E**nvironnement pour le **T**raitement **A**utomatique du **L**angage.
 
+| Système          | Installation                                   | Désinstallation                                          |
+|------------------|------------------------------------------------|----------------------------------------------------------|
+| macOS            | [Installer](#macos)                            | [Désinstaller](#désinstaller-sous-macos-ou-linux)        |
+| Windows          | [Installer](#windows)                          | [Désinstaller](#désinstaller-sous-windows)               |
+| Linux / ChromeOS | [Installer](#chromeos--linux)                  | [Désinstaller](#désinstaller-sous-macos-ou-linux)        |
+
 J'ai assemblé un ensemble de paquets Emacs (*packages*) qui couvrent toutes les tâches requises pour la réalisation d'un projet ou d'une étude de cas en TAL :
 
 - Analyse, observations et annotations de textes
@@ -251,17 +257,23 @@ Un script retire tout ce que l'installation et l'Assistant ont posé. Il procèd
 
 Le dossier `Documents/MetalEmacs` (signets, profils personnels) n'est jamais touché. Fermer Emacs avant de lancer le script.
 
-**macOS / Linux** :
+### Désinstaller sous macOS ou Linux
+
+Dans le Terminal :
 
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/JacquesLadouceur/metalemacs/main/uninstall.sh)"
 ```
 
-**Windows** (PowerShell ouvert normalement) :
+### Désinstaller sous Windows
+
+Dans PowerShell ouvert normalement :
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/JacquesLadouceur/metalemacs/main/uninstall.ps1)))
 ```
+
+### Options
 
 Pour tout retirer sans questions jusqu'à l'étape 4, ajouter `desinstaller --tout` à la fin de la commande macOS/Linux, ou `-Tout` à la fin de la commande Windows. Pour inclure aussi Homebrew ou Scoop, ajouter de plus `--avec-gestionnaire` ou `-AvecGestionnaire`.
 
