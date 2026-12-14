@@ -109,7 +109,7 @@ Fermer ensuite PowerShell, puis lancer **Emacs** depuis le menu Démarrer. Selon
 > ```
 
 > [!NOTE]
-> Pendant l'installation de **MSYS2** depuis l'Assistant, MetalEmacs procède à son premier démarrage, qui crée le trousseau de signatures de `pacman`. L'opération prend une à deux minutes sans qu'aucune fenêtre ne s'ouvre : c'est normal, il ne faut pas l'interrompre. La console de l'Assistant indique quand elle est terminée.
+> **MSYS2** n'est plus nécessaire pour lire les PDF : l'Assistant installe le serveur epdfinfo sans lui. Si vous l'installez tout de même depuis l'Assistant, sachez que pendant son installation, MetalEmacs procède à son premier démarrage, qui crée le trousseau de signatures de `pacman`. L'opération prend une à deux minutes sans qu'aucune fenêtre ne s'ouvre : c'est normal, il ne faut pas l'interrompre. La console de l'Assistant indique quand elle est terminée.
 
 #### ChromeOS / Linux
 
@@ -201,7 +201,7 @@ Une fois MetalEmacs démarré, ouvrir l'**Assistant** et installer les outils do
 - Miniconda et l'environnement Python TAL
 - SWI-Prolog
 - Quarto (documents et présentations)
-- Poppler, pdf-tools et le serveur epdfinfo (annotation de PDF ; MSYS2 sous Windows)
+- Poppler, pdf-tools et le serveur epdfinfo (annotation de PDF)
 - Node.js et les agents IA
 - etc.
 

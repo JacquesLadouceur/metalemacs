@@ -22,6 +22,12 @@
 ;;                   les sources du Lisp, comme ailleurs : c'est alors le
 ;;                   Lisp qui fait autorité.
 ;;
+;;                   Voie privilégiée désormais : une ARCHIVE préparée
+;;                   par le mainteneur (epdfinfo + DLL, publiée comme
+;;                   release GitHub), installée hors de MSYS2.  Aucune
+;;                   mise à jour de MSYS2 ne peut alors la casser, et
+;;                   MSYS2 lui-même n'est plus nécessaire.
+;;
 ;;   macOS, Linux  — le serveur est COMPILÉ depuis les sources du paquet
 ;;                   Lisp.  C'est donc le Lisp qui fait autorité, et
 ;;                   l'accord est acquis par construction.
@@ -114,6 +120,46 @@ Sa présence fait passer l'autorité du paquet MSYS2 au Lisp, comme sur
 macOS et Linux.  Un simple fichier, pour que le test reste gratuit :
 l'Assistant le consulte à chaque rendu, et interroger pacman y coûterait
 un sous-processus de plus.")
+
+(defcustom metal-pdf-serveur-archive-dossier
+  (expand-file-name "MetalEmacs/epdfinfo/"
+                    (or (getenv "LOCALAPPDATA") (expand-file-name "~/")))
+  "Dossier où l'archive Windows du serveur est installée.
+Hors de `user-emacs-directory' : ni la mise à jour (`git clean'), ni
+l'archivage des données personnelles par la désinstallation ne doivent
+toucher à ces 60 Mo de binaires."
+  :type 'directory
+  :group 'metal-pdf-serveur)
+
+(defconst metal-pdf-serveur-depot-metalemacs
+  "https://github.com/JacquesLadouceur/metalemacs"
+  "Dépôt de MetalEmacs, dont les releases portent l'archive du serveur.")
+
+(defun metal-pdf-serveur--archive-nom ()
+  "Nom de l'archive Windows pour la version de référence."
+  (format "epdfinfo-%s-windows-x64.zip" metal-pdf-version-attendue))
+
+(defun metal-pdf-serveur--archive-url ()
+  "Adresse de téléchargement de l'archive Windows."
+  (format "%s/releases/download/epdfinfo-%s/%s"
+          metal-pdf-serveur-depot-metalemacs metal-pdf-version-attendue
+          (metal-pdf-serveur--archive-nom)))
+
+(defun metal-pdf-serveur--exe-archive ()
+  "Emplacement d'epdfinfo.exe dans l'archive installée."
+  (expand-file-name "bin/epdfinfo.exe" metal-pdf-serveur-archive-dossier))
+
+(defun metal-pdf-serveur-archive-p ()
+  "Non-nil si, sous Windows, le serveur de l'archive est installé."
+  (and (eq system-type 'windows-nt)
+       (file-executable-p (metal-pdf-serveur--exe-archive))))
+
+(defun metal-pdf-serveur-archive-offerte-p ()
+  "Non-nil si une archive Windows est publiée pour la version de référence."
+  (and (eq system-type 'windows-nt)
+       (boundp 'metal-pdf-archive-windows-sha256)
+       (stringp metal-pdf-archive-windows-sha256)
+       (string-match-p "\\`[0-9a-f]\\{64\\}\\'" metal-pdf-archive-windows-sha256)))
 
 (defun metal-pdf-serveur-compile-p ()
   "Non-nil si, sous Windows, le serveur en place a été compilé localement."
@@ -217,13 +263,15 @@ Cherché dans chaque environnement connu, le préféré d'abord.  Le binaire
 y côtoie ses DLL, ce qui évite le conflit classique avec les
 bibliothèques de Git for Windows."
   (let ((racine (metal-pdf-serveur-msys2-racine)))
-    (when racine
+    (cond
+     ((metal-pdf-serveur-archive-p) (metal-pdf-serveur--exe-archive))
+     (racine
       (cl-some (lambda (variante)
                  (let ((exe (expand-file-name
                              (concat (cdr variante) "/bin/epdfinfo.exe")
                              racine)))
                    (and (file-executable-p exe) exe)))
-               metal-pdf-serveur-variantes-msys2))))
+               metal-pdf-serveur-variantes-msys2)))))
 
 (defvar pdf-info-epdfinfo-program)      ; défini par `pdf-info.el'
 
@@ -338,6 +386,7 @@ Sous Windows, MSYS2 impose sa version : elle fait autorité — sauf si le
 serveur a dû être compilé faute de paquet publié.  Ailleurs, le serveur
 est compilé depuis les sources du Lisp, qui fait autorité."
   (and (eq system-type 'windows-nt)
+       (not (metal-pdf-serveur-archive-p))
        (not (metal-pdf-serveur-compile-p))))
 
 (defun metal-pdf-serveur-version-visee ()
@@ -486,7 +535,10 @@ visée est celle de référence ou celle du cache."
          (installee (and pilote (metal-pdf-serveur-version-installee)))
          (v (or installee metal-pdf-version-attendue)))
     (cond
+     ;; MSYS2 n'est requis que si aucune archive n'est publiée.
      ((and (eq system-type 'windows-nt)
+           (not (metal-pdf-serveur-archive-p))
+           (not (metal-pdf-serveur-archive-offerte-p))
            (not (metal-pdf-serveur-msys2-present-p)))
       (cons 'sans-msys2 nil))
      ((and pilote (null installee)) (cons 'absent nil))
@@ -514,7 +566,7 @@ visée est celle de référence ou celle du cache."
          (v (cdr etat)))
     (pcase (car etat)
       ('sans-msys2 "MSYS2 requis pour lire les PDF dans Emacs (~1 Go)")
-      ('absent (if (metal-pdf-serveur-pilote-par-le-serveur-p)
+      ('absent (if (eq system-type 'windows-nt)
                    "serveur non installé — les PDF passent par doc-view"
                  "serveur non compilé — bouton Réparer"))
       ('sans-clone "paquet Lisp pas encore installé")
@@ -563,7 +615,15 @@ serveur fourni, ou recompiler le serveur depuis les sources du Lisp."
           ;; pdf-tools le sache : on rebranche avant de conclure quoi que
           ;; ce soit.
           (metal-pdf-serveur-brancher-programme)
-          (not (metal-pdf-serveur-msys2-present-p)))
+          (metal-pdf-serveur-archive-p))
+        ;; Archive en place : seul le Lisp peut être désaccordé.
+        (metal-pdf-serveur-aligner-straight)
+        (metal-pdf-serveur--rafraichir-assistant)
+        (message "%s" (metal-pdf-serveur--bilan-alignement
+                       metal-pdf-version-attendue)))
+       ((metal-pdf-serveur-archive-offerte-p)
+        (metal-pdf-serveur-installer))
+       ((not (metal-pdf-serveur-msys2-present-p))
         (user-error "MSYS2 requis — installez-le depuis l'Assistant"))
        ;; Pas de paquet (jamais installé, ou serveur compilé faute de
        ;; paquet publié) : l'installation choisit d'elle-même entre le
@@ -871,6 +931,12 @@ l'accord est donc acquis sans autre intervention."
   (interactive)
   (unless (eq system-type 'windows-nt)
     (user-error "Ici le serveur se compile : utilisez Réparer"))
+  (if (metal-pdf-serveur-archive-offerte-p)
+      (metal-pdf-serveur--installer-archive)
+    (metal-pdf-serveur--installer-par-msys2)))
+
+(defun metal-pdf-serveur--installer-par-msys2 ()
+  "Installe le serveur par MSYS2 : paquet publié, ou compilation."
   (let ((pacman (metal-pdf-serveur--pacman)))
     (unless pacman
       (user-error "MSYS2 introuvable — installez-le d'abord depuis l'Assistant"))
@@ -1094,10 +1160,150 @@ Quatre temps :
                              metal-pdf-version-attendue))
                   (metal-pdf-serveur--rafraichir-assistant))))))))))))
 
+;;; --- Archive préparée (Windows) ----------------------------------------
+;;
+;; Voie privilégiée sous Windows : une archive epdfinfo + DLL, fabriquée
+;; une fois par le mainteneur et publiée comme release GitHub.  Elle ne
+;; dépend pas de MSYS2 (1 Go de moins), ne se compile pas chez l'étudiant,
+;; et aucune mise à jour de Poppler ne peut la casser : ses DLL lui
+;; appartiennent.  Elle porte la version de référence, donc le Lisp fait
+;; autorité, comme sur macOS et Linux.
+
+(defun metal-pdf-serveur--outil-windows (nom)
+  "Chemin d'un outil livré avec Windows (curl.exe, tar.exe)."
+  (expand-file-name (concat "System32/" nom)
+                    (or (getenv "SystemRoot") "C:/Windows")))
+
+(defun metal-pdf-serveur--sha256-fichier (fichier)
+  "Empreinte SHA-256 de FICHIER, lu octet par octet."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally fichier)
+    (secure-hash 'sha256 (current-buffer))))
+
+(defun metal-pdf-serveur--installer-archive ()
+  "Télécharge, vérifie et installe l'archive Windows du serveur.
+En cas d'échec, se rabat sur MSYS2 s'il est présent."
+  (let* ((url (metal-pdf-serveur--archive-url))
+         (zip (expand-file-name (metal-pdf-serveur--archive-nom)
+                                temporary-file-directory))
+         (curl (metal-pdf-serveur--outil-windows "curl.exe"))
+         (tar (metal-pdf-serveur--outil-windows "tar.exe"))
+         (dl-args (list "-L" "--fail" "--retry" "3" "-o" zip url))
+         (tampon (metal-pdf-serveur--console "epdfinfo Install" curl dl-args))
+         (repli
+          (lambda (raison)
+            (metal-pdf-serveur--ecrire-console tampon (format "\n⚠ %s\n" raison))
+            (ignore-errors (delete-file zip))
+            (if (metal-pdf-serveur-msys2-present-p)
+                (progn
+                  (message "⚠ %s — repli sur MSYS2" raison)
+                  (metal-pdf-serveur--installer-par-msys2))
+              (metal-pdf-serveur--conclure
+               tampon 1 "" (concat "❌ " raison ". Voir %s"))
+              (metal-pdf-serveur--rafraichir-assistant)))))
+    (display-buffer tampon)
+    (message "📦 Téléchargement du serveur epdfinfo %s…" metal-pdf-version-attendue)
+    (metal-pdf-serveur--lancer
+     "epdfinfo-telechargement" tampon curl dl-args
+     (lambda (code)
+       (cond
+        ((/= code 0)
+         (funcall repli (format "Téléchargement impossible (curl, code %d)" code)))
+        ((not (string= (metal-pdf-serveur--sha256-fichier zip)
+                       metal-pdf-archive-windows-sha256))
+         (funcall repli "Archive refusée : empreinte SHA-256 inattendue"))
+        (t
+         (metal-pdf-serveur--ecrire-console tampon "\n✓ Empreinte SHA-256 vérifiée\n")
+         (when (file-directory-p metal-pdf-serveur-archive-dossier)
+           (delete-directory metal-pdf-serveur-archive-dossier t))
+         (make-directory metal-pdf-serveur-archive-dossier t)
+         (let ((x-args (list "-x" "-f" zip "-C"
+                             (directory-file-name metal-pdf-serveur-archive-dossier))))
+           (metal-pdf-serveur--ecrire-console
+            tampon (format "\n$ %s %s\n" tar (mapconcat #'identity x-args " ")))
+           (metal-pdf-serveur--lancer
+            "epdfinfo-extraction" tampon tar x-args
+            (lambda (code)
+              (ignore-errors (delete-file zip))
+              (if (or (/= code 0) (not (metal-pdf-serveur-archive-p)))
+                  (funcall repli "Extraction de l'archive impossible")
+                (metal-pdf-serveur--conclure tampon 0 "" "")
+                (metal-pdf-serveur--installation-reussie)
+                (metal-pdf-serveur-noter-construction)
+                (metal-pdf-serveur-brancher-programme)
+                (metal-pdf-serveur-aligner-straight)
+                (metal-pdf-serveur-invalider-etat)
+                (message "✅ Serveur epdfinfo %s installé. %s"
+                         metal-pdf-version-attendue
+                         (metal-pdf-serveur--bilan-alignement
+                          metal-pdf-version-attendue))
+                (metal-pdf-serveur--rafraichir-assistant)))
+            metal-pdf-serveur-codage-windows)))))
+     metal-pdf-serveur-codage-windows)))
+
+;;;###autoload
+(defun metal-pdf-serveur-fabriquer-archive ()
+  "Fabrique l'archive Windows du serveur epdfinfo.  Réservé au mainteneur.
+
+Prérequis : MSYS2 installé, et epdfinfo compilé par l'Assistant (il se
+trouve alors dans ucrt64/bin).  Lance outils/fabriquer-epdfinfo.sh dans
+bash UCRT64, qui rassemble epdfinfo.exe, pdftotext.exe et leurs DLL,
+vérifie que le serveur démarre sans MSYS2, et produit le zip sur le
+Bureau.  L'empreinte SHA-256 à reporter dans `metal-pdf-version.el' est
+affichée à la fin, et copiée dans le presse-papiers."
+  (interactive)
+  (unless (eq system-type 'windows-nt)
+    (user-error "L'archive se fabrique sous Windows"))
+  (let* ((racine (or (metal-pdf-serveur-msys2-racine)
+                     (user-error "MSYS2 requis")))
+         (bash (expand-file-name "usr/bin/bash.exe" racine))
+         (script (expand-file-name "outils/fabriquer-epdfinfo.sh" user-emacs-directory))
+         (bureau (let ((b (expand-file-name "Desktop" (getenv "USERPROFILE"))))
+                   (if (file-directory-p b) b (expand-file-name "~/"))))
+         (commande (format "bash \"$(cygpath -u '%s')\" '%s' \"$(cygpath -u '%s')\""
+                           script metal-pdf-version-attendue bureau))
+         (tampon (metal-pdf-serveur--console "epdfinfo Archive" bash
+                                             (list "-lc" commande))))
+    (unless (file-exists-p script)
+      (user-error "%s introuvable" script))
+    (display-buffer tampon)
+    (let ((process-environment
+           (append '("MSYSTEM=UCRT64" "CHERE_INVOKING=1") process-environment)))
+      (metal-pdf-serveur--lancer
+       "epdfinfo-archive" tampon bash (list "-lc" commande)
+       (lambda (code)
+         (if (/= code 0)
+             (metal-pdf-serveur--conclure
+              tampon code "" "❌ Fabrication de l'archive impossible. Voir %s")
+           (let ((zip (expand-file-name (metal-pdf-serveur--archive-nom) bureau)))
+             (let ((ligne (format "(defconst metal-pdf-archive-windows-sha256 \"%s\""
+                                  (metal-pdf-serveur--sha256-fichier zip))))
+               (kill-new ligne)
+               (metal-pdf-serveur--ecrire-console
+                tampon
+                (format (concat "\nÀ faire :\n"
+                                "  1. Publier %s comme release GitHub, balise epdfinfo-%s\n"
+                                "     (%s/releases/new).\n"
+                                "  2. Dans metal-pdf-version.el, reporter (copié dans le presse-papiers) :\n"
+                                "     %s\n")
+                        zip metal-pdf-version-attendue
+                        metal-pdf-serveur-depot-metalemacs ligne))
+               (metal-pdf-serveur--conclure
+                tampon 0 "✅ Archive fabriquée — empreinte copiée dans le presse-papiers" "")))))))))
+
 ;;;###autoload
 (cl-defun metal-pdf-serveur-desinstaller ()
   "Retire le paquet MSYS2 fournissant le serveur epdfinfo."
   (interactive)
+  (when (metal-pdf-serveur-archive-p)
+    (when (yes-or-no-p
+           "Retirer le serveur epdfinfo ? Les PDF passeront à doc-view ")
+      (delete-directory metal-pdf-serveur-archive-dossier t)
+      (setq pdf-info-epdfinfo-program nil)
+      (metal-pdf-serveur--rafraichir-assistant)
+      (message "✅ Serveur epdfinfo retiré — les PDF s'ouvriront dans doc-view"))
+    (cl-return-from metal-pdf-serveur-desinstaller))
   (when (metal-pdf-serveur-compile-p)
     (when (yes-or-no-p
            "Retirer le serveur epdfinfo compilé ? Les PDF passeront à doc-view ")

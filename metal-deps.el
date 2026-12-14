@@ -1189,6 +1189,9 @@ un processus passe donc par un timer."
    ((and (boundp 'metal-pdf-serveur-signatures-refusees)
          metal-pdf-serveur-signatures-refusees)
     "signatures refusées par pacman — bouton « Réparer le trousseau »")
+   ((and (fboundp 'metal-pdf-serveur-archive-offerte-p)
+         (metal-pdf-serveur-archive-offerte-p))
+    "Facultatif : le serveur epdfinfo s'installe sans lui")
    (t "Requis pour lire les PDF")))
 
 (defun metal-deps-msys2-aide-trousseau ()
@@ -1813,7 +1816,12 @@ Sous Windows dès que MSYS2 est là ; ailleurs dès que pdf-tools est en
 place, puisque l'accord s'y vérifie aussi — le bouton y recompile le
 serveur."
   (if (eq system-type 'windows-nt)
-      (metal-deps--msys2-present-p)
+      ;; Avec une archive publiée, MSYS2 n'est plus un préalable.
+      (or (and (fboundp 'metal-pdf-serveur-archive-offerte-p)
+               (metal-pdf-serveur-archive-offerte-p))
+          (and (fboundp 'metal-pdf-serveur-archive-p)
+               (metal-pdf-serveur-archive-p))
+          (metal-deps--msys2-present-p))
     (metal-deps--epdfinfo-present-p)))
 
 (defun metal-deps--pdftotext-msys2 ()
