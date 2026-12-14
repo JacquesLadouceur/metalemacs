@@ -11,7 +11,10 @@
 ;; straight.el), par metal-deps.el (affichage) et par
 ;; metal-pdf-serveur.el (comparaison).
 ;;
-;; FICHIER GÉNÉRÉ — réécrit par `M-x metal-pdfinfo-mise-a-jour'.
+;; Pour changer de version de pdf-tools : mettre à jour les deux
+;; premières constantes, puis refaire l'archive Windows du serveur
+;; (`M-x metal-pdf-serveur-fabriquer-archive', sur un poste Windows) et
+;; reporter son empreinte dans la troisième.
 
 ;;; Code:
 
@@ -23,6 +26,15 @@ Lisp et le binaire se désaccordent.")
 (defconst metal-pdf-commit-attendu "5245f092e35712df6559a7782a93bb61896175dd"
   "Commit git correspondant à la balise v`metal-pdf-version-attendue'.
 Utilisé comme `:commit' dans la recette straight.el de pdf-tools.")
+
+(defconst metal-pdf-archive-windows-sha256 ""
+  "Empreinte SHA-256 de l'archive Windows du serveur epdfinfo.
+L'archive epdfinfo-VERSION-windows-x64.zip est publiée comme release
+GitHub du dépôt MetalEmacs, sous la balise epdfinfo-VERSION.  L'Assistant
+la télécharge et refuse de l'installer si son empreinte diffère.
+
+Vide : aucune archive n'est publiée pour cette version, et l'Assistant
+s'en remet à MSYS2 (paquet, ou compilation).")
 
 (provide 'metal-pdf-version)
 ;;; metal-pdf-version.el ends here

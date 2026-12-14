@@ -285,6 +285,8 @@ param([switch]$Tout, [switch]$AvecGestionnaire)
                     ForEach-Object { Supprimer $_.FullName }
             }
         }
+        # Serveur epdfinfo installé par l'Assistant, hors de .emacs.d
+        Supprimer (Join-Path $env:LOCALAPPDATA 'MetalEmacs')
         Ok 'Documents\MetalEmacs est conservé (signets, profils personnels…)'
     }
 
