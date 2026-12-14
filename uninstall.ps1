@@ -13,7 +13,8 @@
 # Étapes, chacune confirmée séparément :
 #   1. MetalEmacs : $HOME\.emacs.d (données personnelles archivées d'abord)
 #   2. Outils installés par l'Assistant (Miniconda, Quarto, SWI-Prolog,
-#      MSYS2, MiKTeX, Node.js, CLI des agents IA…)
+#      MSYS2, MiKTeX, Node.js, CLI des agents IA…), ainsi que leurs copies
+#      posées hors de l'Assistant (winget, installateurs officiels)
 #   3. Comptes et réglages des agents IA (~\.claude, ~\.codex…)
 #   4. Emacs et les prérequis posés par install.ps1 (HOME, dépôt extras…)
 #   5. Scoop (seulement avec -AvecGestionnaire ou sur demande)
@@ -125,6 +126,76 @@ param([switch]$Tout, [switch]$AvecGestionnaire)
                       "$env:USERPROFILE\.codex", "$env:USERPROFILE\.gemini\antigravity-cli",
                       "$env:USERPROFILE\.config\antigravity"
 
+    # ── Programmes déclarés au registre (winget, installateurs officiels) ──
+    # Ce que l'Assistant installe passe par Scoop, qui n'inscrit rien au
+    # registre.  Ce qu'on y trouve sous ces noms vient donc d'une
+    # ancienne installation ou d'un installateur officiel : à l'Assistant,
+    # ces copies paraissent présentes mais il n'en retrouve pas les
+    # composants (voir l'avertissement du README).
+    $MotifEmacs  = '^(GNU )?Emacs\b'
+    $MotifOutils = '^(MSYS2|Quarto|MiKTeX|SWI-Prolog|Miniconda3?|Anaconda3?|GPL Ghostscript|Ghostscript|draw\.io|Node\.js|SumatraPDF)\b'
+
+    function Trouver-Programmes($motif) {
+        $cles = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+        Get-ItemProperty -Path $cles -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -match $motif -and $_.UninstallString -and -not $_.SystemComponent } |
+            Sort-Object DisplayName -Unique
+    }
+
+    # Lance le désinstalleur déclaré par ENTREE, en silence quand on sait
+    # le faire, et attend que l'entrée quitte le registre.
+    function Desinstaller-Programme($entree) {
+        $nom = $entree.DisplayName
+        $chaine = if ($entree.QuietUninstallString) { $entree.QuietUninstallString } else { $entree.UninstallString }
+        if ($chaine -match '^\s*"([^"]+)"\s*(.*)$') { $exe = $Matches[1]; $argsDes = $Matches[2] }
+        else { $exe, $argsDes = $chaine -split '\s+', 2 }
+        $argsDes = "$argsDes".Trim()
+        $silencieux = $true
+        $fichier = Split-Path $exe -Leaf
+        if ($exe -match 'msiexec') {
+            $argsDes = ($argsDes -replace '/I', '/X') + ' /qn /norestart'
+        } elseif ($entree.QuietUninstallString) {
+            # déjà silencieux par construction
+        } elseif ($nom -match '^MSYS2') {
+            $argsDes = 'pr --confirm-command'                    # Qt Installer Framework
+        } elseif ($fichier -match '^unins\d+\.exe$') {
+            $argsDes = "$argsDes /VERYSILENT /SUPPRESSMSGBOXES /NORESTART".Trim()   # Inno Setup
+        } elseif ($fichier -match '^(uninst|uninstall)') {
+            $argsDes = "$argsDes /S".Trim()                       # NSIS
+        } else {
+            $silencieux = $false                                  # inconnu : fenêtre normale
+        }
+        $pourTous = $entree.PSPath -like '*HKEY_LOCAL_MACHINE*'
+        $note = @()
+        if ($pourTous) { $note += 'fenêtre UAC à accepter' }
+        if (-not $silencieux) { $note += 'suivez la fenêtre du désinstalleur' }
+        Write-Host "      Désinstallation de $nom$(if ($note) { ' (' + ($note -join ', ') + ')' })…"
+        try {
+            $params = @{ FilePath = $exe; Wait = $true }
+            if ($argsDes) { $params.ArgumentList = $argsDes }
+            if ($pourTous) { $params.Verb = 'RunAs' }
+            Start-Process @params
+        } catch {
+            Reste "$nom : désinstallation refusée ou impossible ($($_.Exception.Message))"
+            return
+        }
+        # Beaucoup de désinstalleurs (NSIS notamment) se recopient dans
+        # %TEMP% et rendent la main aussitôt : on attend que l'entrée du
+        # registre disparaisse, plus longtemps si l'utilisateur doit cliquer.
+        $delai = if ($silencieux) { 180 } else { 600 }
+        $cle = $entree.PSPath
+        for ($i = 0; $i -lt $delai -and (Test-Path -LiteralPath $cle); $i++) { Start-Sleep -Seconds 1 }
+        if (Test-Path -LiteralPath $cle) {
+            Reste "$nom toujours installé : Paramètres > Applications > $nom > Désinstaller"
+        } else {
+            Ok "$nom retiré"
+            $dossier = $entree.InstallLocation
+            if ($dossier -and (Test-Path -LiteralPath $dossier)) { Supprimer $dossier }
+        }
+    }
+
     # ── Étape 1 : MetalEmacs ─────────────────────────────────────────────
     function Archiver-Donnees {
         $dossierDest = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'MetalEmacs'
@@ -191,8 +262,10 @@ param([switch]$Tout, [switch]$AvecGestionnaire)
         foreach ($d in "$env:USERPROFILE\miniconda3", "$env:USERPROFILE\.conda", "$env:USERPROFILE\.condarc") {
             if (Test-Path -LiteralPath $d) { $presents += $d }
         }
+        $horsScoop = @(Trouver-Programmes $MotifOutils)
+        foreach ($p in $horsScoop) { $presents += "$($p.DisplayName) (installateur officiel ou winget)" }
         if (-not $presents) { Ok 'Aucun outil à retirer'; return }
-        Write-Host '      Seront retirés :'
+        Write-Host '      Seront retirés (y compris les copies posées hors de l''Assistant) :'
         Lister $presents
         if (-not (Confirmer 'Retirer ces outils ?' 'o')) { return }
 
@@ -207,6 +280,7 @@ param([switch]$Tout, [switch]$AvecGestionnaire)
             Retirer-DuPathUtilisateur (Join-Path $DossierAgy 'bin')
         }
         Scoop-Retirer $scoopPresents
+        foreach ($p in $horsScoop) { Desinstaller-Programme $p }
         Supprimer "$env:USERPROFILE\miniconda3"
         Supprimer "$env:USERPROFILE\.conda"
         Supprimer "$env:USERPROFILE\.condarc"
@@ -227,50 +301,6 @@ param([switch]$Tout, [switch]$AvecGestionnaire)
         if ((Test-Path $gemini) -and -not (Get-ChildItem $gemini -Force)) { Remove-Item $gemini }
     }
 
-    # Entrées « GNU Emacs » du registre des programmes installés.
-    function Trouver-EmacsSysteme {
-        $cles = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-                'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
-                'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
-        Get-ItemProperty -Path $cles -ErrorAction SilentlyContinue |
-            Where-Object { $_.DisplayName -match '^(GNU )?Emacs\b' -and $_.UninstallString }
-    }
-
-    function Desinstaller-EmacsSysteme($entree) {
-        $nom = $entree.DisplayName
-        # UninstallString : « "C:\...\Uninstall.exe" » ou « C:\...\Uninstall.exe /x »
-        $chaine = if ($entree.QuietUninstallString) { $entree.QuietUninstallString } else { $entree.UninstallString }
-        if ($chaine -match '^\s*"([^"]+)"\s*(.*)$') { $exe = $Matches[1]; $argsDes = $Matches[2] }
-        else { $exe, $argsDes = $chaine -split '\s+', 2 }
-        if ($exe -match 'msiexec') {
-            $argsDes = ($argsDes -replace '/I', '/X') + ' /qn'
-        } elseif ($argsDes -notmatch '/S') {
-            $argsDes = "$argsDes /S".Trim()
-        }
-        $pourTous = $entree.PSPath -like '*HKEY_LOCAL_MACHINE*'
-        Write-Host "      Désinstallation de $nom$(if ($pourTous) { ' (fenêtre UAC à accepter)' })…"
-        try {
-            $params = @{ FilePath = $exe; Wait = $true }
-            if ($argsDes) { $params.ArgumentList = $argsDes }
-            if ($pourTous) { $params.Verb = 'RunAs' }
-            Start-Process @params
-        } catch {
-            Reste "$nom : désinstallation refusée ou impossible ($($_.Exception.Message))"
-            return
-        }
-        # Le désinstalleur NSIS se recopie dans %TEMP% et rend la main
-        # aussitôt : on attend que l'entrée du registre disparaisse.
-        $cle = $entree.PSPath
-        for ($i = 0; $i -lt 60 -and (Test-Path -LiteralPath $cle); $i++) { Start-Sleep -Seconds 1 }
-        if (Test-Path -LiteralPath $cle) {
-            Reste "$nom toujours installé : Paramètres > Applications > $nom > Désinstaller"
-        } else {
-            Ok "$nom retiré"
-            $dossier = $entree.InstallLocation
-            if ($dossier -and (Test-Path -LiteralPath $dossier)) { Supprimer $dossier }
-        }
-    }
-
     # ── Étape 4 : Emacs et prérequis ─────────────────────────────────────
     function Etape-Emacs {
         Info '4. Emacs et prérequis posés par install.ps1'
@@ -284,7 +314,7 @@ param([switch]$Tout, [switch]$AvecGestionnaire)
         # registre des programmes installés, et non par un chemin : il se
         # range dans un sous-dossier versionné (Emacs\emacs-30.2\bin) et
         # peut être installé pour tous ou pour le seul utilisateur.
-        $emacsSysteme = @(Trouver-EmacsSysteme)
+        $emacsSysteme = @(Trouver-Programmes $MotifEmacs)
         foreach ($e in $emacsSysteme) {
             $presents += "$($e.DisplayName) (winget ou installateur officiel)"
         }
@@ -293,7 +323,7 @@ param([switch]$Tout, [switch]$AvecGestionnaire)
         if (-not (Confirmer 'Retirer ces éléments ?' 'o')) { return }
 
         Scoop-Retirer $paquets
-        foreach ($e in $emacsSysteme) { Desinstaller-EmacsSysteme $e }
+        foreach ($e in $emacsSysteme) { Desinstaller-Programme $e }
         if ($bucketExtras) {
             # Ne retirer « extras » que si plus aucune application n'en vient.
             $utilise = Get-ChildItem (Join-Path $DossierScoop 'apps') -Directory -ErrorAction SilentlyContinue |

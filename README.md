@@ -250,7 +250,7 @@ Redémarrer ensuite Emacs ; les nouveaux paquets seront téléchargés automatiq
 Un script retire tout ce que l'installation et l'Assistant ont posé. Il procède par étapes, chacune confirmée séparément :
 
 1. **MetalEmacs** : `.emacs.d` est supprimé, après archivage de vos fichiers personnels qui s'y trouvent (corbeille, notes, calendriers, préférences) dans `Documents/MetalEmacs`. Les lignes ajoutées aux fichiers du shell sont retirées.
-2. **Outils de l'Assistant** : Miniconda, Quarto, SWI-Prolog, Poppler, MSYS2, MiKTeX, Node.js, outils des agents IA, etc.
+2. **Outils de l'Assistant** : Miniconda, Quarto, SWI-Prolog, Poppler, MSYS2, MiKTeX, Node.js, outils des agents IA, etc. Sous Windows, les copies de ces outils installées hors de l'Assistant (winget, installateurs officiels) sont retirées aussi : une désinstallation suivie d'une installation remet donc une ancienne installation de MetalEmacs dans l'état attendu.
 3. **Comptes des agents IA** (`.claude`, `.codex`…) : réponse « non » par défaut, car cette étape déconnecte les agents même pour un usage hors de MetalEmacs.
 4. **Emacs** et les prérequis posés par le script d'installation.
 5. **Homebrew** ou **Scoop** : seulement sur demande explicite, car leur retrait emporte tous les logiciels qu'ils gèrent.
