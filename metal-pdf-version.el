@@ -27,7 +27,7 @@ Lisp et le binaire se désaccordent.")
   "Commit git correspondant à la balise v`metal-pdf-version-attendue'.
 Utilisé comme `:commit' dans la recette straight.el de pdf-tools.")
 
-(defconst metal-pdf-archive-windows-sha256 ""
+(defconst metal-pdf-archive-windows-sha256 "adb36155b213aa3b23f160a197e86596cf121759a594e941337ec5688d1f0db6"
   "Empreinte SHA-256 de l'archive Windows du serveur epdfinfo.
 L'archive epdfinfo-VERSION-windows-x64.zip est publiée comme release
 GitHub du dépôt MetalEmacs, sous la balise epdfinfo-VERSION.  L'Assistant
