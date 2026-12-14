@@ -144,14 +144,51 @@ param([switch]$Tout, [switch]$AvecGestionnaire)
             Sort-Object DisplayName -Unique
     }
 
+    function Retirer-EntreeOrpheline($entree, $pourTous) {
+        $nom = $entree.DisplayName
+        $cle = $entree.PSPath -replace '^Microsoft\.PowerShell\.Core\\Registry::', 'Registry::'
+        $dossier = $entree.InstallLocation
+        Write-Host "      $nom : désinstalleur introuvable, retrait de l'entrée orpheline$(if ($pourTous) { ' (fenêtre UAC à accepter)' })…"
+        $cmd = "Remove-Item -LiteralPath '$cle' -Recurse -Force"
+        if ($dossier -and (Test-Path -LiteralPath $dossier)) {
+            $cmd += "; Remove-Item -LiteralPath '$dossier' -Recurse -Force"
+        }
+        try {
+            if ($pourTous) {
+                Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden `
+                    -ArgumentList '-NoProfile', '-Command', $cmd
+            } else {
+                Invoke-Expression $cmd
+            }
+        } catch {
+            Reste "$nom : entrée orpheline non retirée ($($_.Exception.Message))"
+            return
+        }
+        if (Test-Path -LiteralPath $entree.PSPath) { Reste "$nom : entrée orpheline toujours au registre" }
+        else { Ok "$nom : entrée orpheline retirée" }
+    }
+
     # Lance le désinstalleur déclaré par ENTREE, en silence quand on sait
     # le faire, et attend que l'entrée quitte le registre.
     function Desinstaller-Programme($entree) {
         $nom = $entree.DisplayName
         $chaine = if ($entree.QuietUninstallString) { $entree.QuietUninstallString } else { $entree.UninstallString }
+        # UninstallString : « "C:\…\Uninstall.exe" /x », mais aussi, sans
+        # guillemets, « C:\Program Files\Emacs\Uninstall.exe » — c'est le cas
+        # de GNU Emacs.  Couper au premier espace donnerait « C:\Program ».
         if ($chaine -match '^\s*"([^"]+)"\s*(.*)$') { $exe = $Matches[1]; $argsDes = $Matches[2] }
-        else { $exe, $argsDes = $chaine -split '\s+', 2 }
+        elseif ($chaine -match '^\s*(.+?\.exe)(\s+.*)?$') { $exe = $Matches[1]; $argsDes = $Matches[2] }
+        else { $exe = $chaine.Trim(); $argsDes = '' }
         $argsDes = "$argsDes".Trim()
+        $pourTous = $entree.PSPath -like '*HKEY_LOCAL_MACHINE*'
+        # Entrée orpheline : le désinstalleur a disparu (désinstallation
+        # interrompue, dossier effacé à la main).  Windows ne peut plus rien
+        # en faire — « Windows ne trouve pas …\Uninstall.exe » — : on retire
+        # nous-mêmes le dossier restant et l'entrée du registre.
+        if ($exe -notmatch 'msiexec' -and -not (Test-Path -LiteralPath $exe)) {
+            Retirer-EntreeOrpheline $entree $pourTous
+            return
+        }
         $silencieux = $true
         $fichier = Split-Path $exe -Leaf
         if ($exe -match 'msiexec') {
@@ -167,26 +204,35 @@ param([switch]$Tout, [switch]$AvecGestionnaire)
         } else {
             $silencieux = $false                                  # inconnu : fenêtre normale
         }
-        $pourTous = $entree.PSPath -like '*HKEY_LOCAL_MACHINE*'
         $note = @()
         if ($pourTous) { $note += 'fenêtre UAC à accepter' }
         if (-not $silencieux) { $note += 'suivez la fenêtre du désinstalleur' }
         Write-Host "      Désinstallation de $nom$(if ($note) { ' (' + ($note -join ', ') + ')' })…"
         try {
-            $params = @{ FilePath = $exe; Wait = $true }
+            $params = @{ FilePath = $exe; PassThru = $true }
             if ($argsDes) { $params.ArgumentList = $argsDes }
             if ($pourTous) { $params.Verb = 'RunAs' }
-            Start-Process @params
+            $proc = Start-Process @params
         } catch {
             Reste "$nom : désinstallation refusée ou impossible ($($_.Exception.Message))"
             return
         }
-        # Beaucoup de désinstalleurs (NSIS notamment) se recopient dans
-        # %TEMP% et rendent la main aussitôt : on attend que l'entrée du
-        # registre disparaisse, plus longtemps si l'utilisateur doit cliquer.
-        $delai = if ($silencieux) { 180 } else { 600 }
+        # On ne bloque pas sur le processus (Start-Process -Wait resterait
+        # muet tout du long) : on surveille, avec des points de progression,
+        # le processus ET l'entrée du registre — beaucoup de désinstalleurs
+        # (NSIS notamment) se recopient dans %TEMP% et rendent la main
+        # aussitôt, l'entrée ne disparaissant qu'à la vraie fin.
+        $delai = if ($silencieux) { 300 } else { 900 }
         $cle = $entree.PSPath
-        for ($i = 0; $i -lt $delai -and (Test-Path -LiteralPath $cle); $i++) { Start-Sleep -Seconds 1 }
+        Write-Host "      En cours (au plus $([int]($delai / 60)) min) ; une fenêtre peut attendre une réponse"
+        Write-Host -NoNewline '      derrière celle-ci, dans la barre des tâches '
+        for ($i = 0; $i -lt $delai; $i++) {
+            $actif = try { $proc -and -not $proc.HasExited } catch { $false }
+            if (-not $actif -and -not (Test-Path -LiteralPath $cle)) { break }
+            Start-Sleep -Seconds 1
+            if ($i % 3 -eq 2) { Write-Host -NoNewline '.' }
+        }
+        Write-Host ''
         if (Test-Path -LiteralPath $cle) {
             Reste "$nom toujours installé : Paramètres > Applications > $nom > Désinstaller"
         } else {
