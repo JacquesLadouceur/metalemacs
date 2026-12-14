@@ -222,13 +222,6 @@ L'accès aux fichiers se règle aussi depuis l'Assistant, mais seulement pour le
 
 Le comportement de l'agent dépend d'un **profil** associé au mode du tampon (Python TAL, Prolog TAL, Documents Quarto-Markdown, Documents Org-mode, Texte simple). Les profils fournis se trouvent dans `metal-agent-profils-defaut/` ; on peut les copier pour créer ses propres profils, qui s'ajoutent à ceux du système.
 
-## Prompts structurés
-
-MetalEmacs permet d'écrire un programme en décrivant ce qu'il doit faire plutôt qu'en le codant directement :
-
-- **Prolog** — le bouton 📝 de la barre agent ouvre, pour `X.pl`, un prompt structuré `X.prompt.org` (sections *Contexte*, *Consignes* et *Tests*). L'agent rend le programme complet, toujours soumis à révision ; le bouton **Tester** exécute chaque test dans SWI-Prolog et affiche OK ou ÉCHEC.
-- **Python** — le bouton 🧭 ouvre un tampon où l'on rédige l'algorithme en Org (*Données*, *Procédure*, *Exemples*). L'agent produit le programme, puis on l'exécute.
-
 ## Mise à jour
 
 Depuis Emacs (recommandé) :
