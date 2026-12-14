@@ -52,14 +52,18 @@ Quelle que soit la plateforme, MetalEmacs nécessite :
 
 ## Installation
 
-Un script prépare le système, installe les prérequis et Emacs, puis clone MetalEmacs dans `.emacs.d`. Il suffit de copier une seule commande. On peut relancer le script sans risque pour compléter ou réparer une installation. Un `.emacs.d` déjà présent est renommé en `.emacs.d.sauvegarde-<date>`, jamais écrasé.
+L'installation se fait en deux étapes :
 
-Une fois le script terminé :
+1. **Installer MetalEmacs** : Emacs, ses prérequis (Git, gestionnaire de paquets) et la configuration MetalEmacs dans `.emacs.d`. Un script le fait en une seule commande.
+2. **Installer les outils** dont vous aurez besoin (Python, Prolog, Quarto, PDF, agents IA…). Cette étape se fait depuis **l'Assistant**, à l'intérieur de MetalEmacs.
 
-1. Lancer Emacs. Le premier démarrage télécharge les paquets et prend 5 à 15 minutes.
-2. Ouvrir l'**Assistant** et installer les outils dont vous aurez besoin : Miniconda (Python), SWI-Prolog, Quarto, pdf-tools et le serveur epdfinfo (annotation de PDF), agents IA, etc.
+### Étape 1 — Installer MetalEmacs
 
-### macOS
+Choisir la commande de votre système ci-dessous. Le script prépare le système, installe les prérequis et Emacs, puis clone MetalEmacs dans `.emacs.d`. On peut le relancer sans risque pour compléter ou réparer une installation. Un `.emacs.d` déjà présent est renommé en `.emacs.d.sauvegarde-<date>`, jamais écrasé.
+
+Une fois le script terminé, lancer Emacs. Le premier démarrage télécharge les paquets et prend 5 à 15 minutes. Passer ensuite à l'[étape 2](#étape-2--installer-les-outils-avec-lassistant).
+
+#### macOS
 
 > [!NOTE]
 > Sur macOS, la touche `Option` correspond à `M` dans Emacs (par exemple `M-x` = `Option-x`).
@@ -77,7 +81,7 @@ Le script installe Homebrew (avec les outils de ligne de commande Xcode), l'ajou
 
 Si un `Emacs.app` installé par une autre voie se trouve déjà dans `/Applications`, le script s'arrête : mettez-le à la corbeille, puis relancez la commande.
 
-### Windows
+#### Windows
 
 > [!NOTE]
 > Sur Windows, la touche `Alt` correspond à `M` dans Emacs (par exemple `M-x` = `Alt-x`).
@@ -101,7 +105,7 @@ Fermer ensuite PowerShell, puis lancer Emacs depuis **menu Démarrer → Scoop A
 > [!NOTE]
 > Pendant l'installation de **MSYS2** depuis l'Assistant, MetalEmacs procède à son premier démarrage, qui crée le trousseau de signatures de `pacman`. L'opération prend une à deux minutes sans qu'aucune fenêtre ne s'ouvre : c'est normal, il ne faut pas l'interrompre. La console de l'Assistant indique quand elle est terminée.
 
-### ChromeOS / Linux
+#### ChromeOS / Linux
 
 > [!NOTE]
 > Sur Linux/ChromeOS, la touche `Alt` correspond à `M` dans Emacs (par exemple `M-x` = `Alt-x`).
@@ -124,10 +128,12 @@ Fermer ensuite PowerShell, puis lancer Emacs depuis **menu Démarrer → Scoop A
 
 3. Lancer Emacs depuis le lanceur d'applications.
 
-### Installation manuelle
+#### Sans le script
 
 <details>
-<summary>Les mêmes étapes, commande par commande</summary>
+<summary>L'étape 1 commande par commande, pour qui préfère ne pas lancer le script</summary>
+
+Ces commandes font exactement ce que fait le script : elles installent Emacs et ses prérequis, puis clonent MetalEmacs. Les outils, eux, s'installent toujours depuis l'Assistant (étape 2).
 
 Si `.emacs.d` existe déjà, le renommer d'abord :
 
@@ -182,7 +188,16 @@ sudo apt install -y -t bookworm-backports emacs
 
 </details>
 
-### L'Assistant d'installation
+### Étape 2 — Installer les outils avec l'Assistant
+
+Une fois MetalEmacs démarré, ouvrir l'**Assistant** et installer les outils dont vous aurez besoin :
+
+- Miniconda et l'environnement Python TAL
+- SWI-Prolog
+- Quarto (documents et présentations)
+- Poppler, pdf-tools et le serveur epdfinfo (annotation de PDF ; MSYS2 sous Windows)
+- Node.js et les agents IA
+- etc.
 
 L'**Assistant** détecte automatiquement la plateforme et l'état de chaque dépendance. Il suffit de cliquer pour installer ou désinstaller — aucune commande shell à taper.
 
@@ -193,7 +208,7 @@ Chaque installation s'affiche dans une **console** au bas de la fenêtre, dont l
 
 Le bouton **Rafraîchir** relit l'état réel du système. C'est lui qu'il faut utiliser après avoir installé quelque chose hors de MetalEmacs, ou après avoir terminé un installateur qui s'ouvre dans sa propre fenêtre — celui de Node.js sur macOS, par exemple.
 
-### Les agents IA
+#### Les agents IA
 
 L'Assistant gère aussi l'installation et l'authentification d'agents IA — **Claude**, **ChatGPT** et **Antigravity**.
 
@@ -207,7 +222,7 @@ L'accès aux fichiers se règle aussi depuis l'Assistant, mais seulement pour le
 
 Le comportement de l'agent dépend d'un **profil** associé au mode du tampon (Python TAL, Prolog TAL, Documents Quarto-Markdown, Documents Org-mode, Texte simple). Les profils fournis se trouvent dans `metal-agent-profils-defaut/` ; on peut les copier pour créer ses propres profils, qui s'ajoutent à ceux du système.
 
-### Prompts structurés
+## Prompts structurés
 
 MetalEmacs permet d'écrire un programme en décrivant ce qu'il doit faire plutôt qu'en le codant directement :
 
