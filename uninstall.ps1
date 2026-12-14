@@ -227,6 +227,50 @@ param([switch]$Tout, [switch]$AvecGestionnaire)
         if ((Test-Path $gemini) -and -not (Get-ChildItem $gemini -Force)) { Remove-Item $gemini }
     }
 
+    # Entrées « GNU Emacs » du registre des programmes installés.
+    function Trouver-EmacsSysteme {
+        $cles = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+        Get-ItemProperty -Path $cles -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -match '^(GNU )?Emacs\b' -and $_.UninstallString }
+    }
+
+    function Desinstaller-EmacsSysteme($entree) {
+        $nom = $entree.DisplayName
+        # UninstallString : « "C:\...\Uninstall.exe" » ou « C:\...\Uninstall.exe /x »
+        $chaine = if ($entree.QuietUninstallString) { $entree.QuietUninstallString } else { $entree.UninstallString }
+        if ($chaine -match '^\s*"([^"]+)"\s*(.*)$') { $exe = $Matches[1]; $argsDes = $Matches[2] }
+        else { $exe, $argsDes = $chaine -split '\s+', 2 }
+        if ($exe -match 'msiexec') {
+            $argsDes = ($argsDes -replace '/I', '/X') + ' /qn'
+        } elseif ($argsDes -notmatch '/S') {
+            $argsDes = "$argsDes /S".Trim()
+        }
+        $pourTous = $entree.PSPath -like '*HKEY_LOCAL_MACHINE*'
+        Write-Host "      Désinstallation de $nom$(if ($pourTous) { ' (fenêtre UAC à accepter)' })…"
+        try {
+            $params = @{ FilePath = $exe; Wait = $true }
+            if ($argsDes) { $params.ArgumentList = $argsDes }
+            if ($pourTous) { $params.Verb = 'RunAs' }
+            Start-Process @params
+        } catch {
+            Reste "$nom : désinstallation refusée ou impossible ($($_.Exception.Message))"
+            return
+        }
+        # Le désinstalleur NSIS se recopie dans %TEMP% et rend la main
+        # aussitôt : on attend que l'entrée du registre disparaisse.
+        $cle = $entree.PSPath
+        for ($i = 0; $i -lt 60 -and (Test-Path -LiteralPath $cle); $i++) { Start-Sleep -Seconds 1 }
+        if (Test-Path -LiteralPath $cle) {
+            Reste "$nom toujours installé : Paramètres > Applications > $nom > Désinstaller"
+        } else {
+            Ok "$nom retiré"
+            $dossier = $entree.InstallLocation
+            if ($dossier -and (Test-Path -LiteralPath $dossier)) { Supprimer $dossier }
+        }
+    }
+
     # ── Étape 4 : Emacs et prérequis ─────────────────────────────────────
     function Etape-Emacs {
         Info '4. Emacs et prérequis posés par install.ps1'
@@ -235,38 +279,21 @@ param([switch]$Tout, [switch]$AvecGestionnaire)
         $bucketExtras = Test-Path (Join-Path $DossierScoop 'buckets\extras')
         if ($bucketExtras) { $presents += 'dépôt Scoop « extras » (s''il ne sert plus)' }
         if ($homeUtil -eq $env:USERPROFILE) { $presents += 'variable d''environnement HOME' }
-        # Un Emacs posé par winget ou l'installateur officiel (ancienne
-        # procédure du README) doit partir aussi.
-        $emacsSysteme = @("$env:ProgramFiles\Emacs", "${env:ProgramFiles(x86)}\Emacs" |
-            Where-Object { $_ -and (Test-Path -LiteralPath $_) })
-        foreach ($e in $emacsSysteme) { $presents += "$e (winget ou installateur officiel)" }
+        # Un Emacs posé par winget ou par l'installateur officiel (ancienne
+        # procédure du README) doit partir aussi.  On le repère par le
+        # registre des programmes installés, et non par un chemin : il se
+        # range dans un sous-dossier versionné (Emacs\emacs-30.2\bin) et
+        # peut être installé pour tous ou pour le seul utilisateur.
+        $emacsSysteme = @(Trouver-EmacsSysteme)
+        foreach ($e in $emacsSysteme) {
+            $presents += "$($e.DisplayName) (winget ou installateur officiel)"
+        }
         if (-not $presents) { Ok 'Rien à retirer'; return }
         Lister $presents
         if (-not (Confirmer 'Retirer ces éléments ?' 'o')) { return }
 
         Scoop-Retirer $paquets
-        if ($emacsSysteme) {
-            # Programme installé pour tous les utilisateurs : Windows
-            # demandera une élévation (fenêtre UAC).
-            $winget = Get-Command winget -ErrorAction SilentlyContinue
-            if ($winget) {
-                $ErrorActionPreference = 'Continue'
-                winget uninstall -e --id GNU.Emacs --silent --accept-source-agreements
-                $ErrorActionPreference = 'Stop'
-            }
-            foreach ($e in $emacsSysteme) {
-                $desinst = Get-ChildItem -LiteralPath $e -Filter 'Uninstall*.exe' -ErrorAction SilentlyContinue |
-                    Select-Object -First 1
-                if ((Test-Path -LiteralPath $e) -and $desinst) {
-                    Start-Process -FilePath $desinst.FullName -ArgumentList '/S' -Verb RunAs -Wait
-                }
-                if (Test-Path -LiteralPath (Join-Path $e 'bin\emacs.exe')) {
-                    Reste "Emacs toujours présent dans $e : Paramètres > Applications > Emacs > Désinstaller"
-                } else {
-                    Ok "Emacs retiré de $e"
-                }
-            }
-        }
+        foreach ($e in $emacsSysteme) { Desinstaller-EmacsSysteme $e }
         if ($bucketExtras) {
             # Ne retirer « extras » que si plus aucune application n'en vient.
             $utilise = Get-ChildItem (Join-Path $DossierScoop 'apps') -Directory -ErrorAction SilentlyContinue |
