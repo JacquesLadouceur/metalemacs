@@ -15,7 +15,7 @@
 # SWI-Prolog, Quarto, pdf-tools, agents IA…) restent du ressort de
 # l'Assistant de MetalEmacs.
 
-set -euo pipefail
+set -Eeuo pipefail
 
 DEPOT="https://github.com/JacquesLadouceur/metalemacs.git"
 CIBLE="$HOME/.emacs.d"
@@ -28,6 +28,8 @@ info()   { printf '\n\033[1;34m==>\033[0m \033[1m%s\033[0m\n' "$*"; }
 ok()     { printf '  \033[32m✓\033[0m %s\n' "$*"; }
 avert()  { printf '  \033[33m⚠\033[0m %s\n' "$*"; }
 echec()  { printf '\n\033[1;31m✗ %s\033[0m\n\n' "$*" >&2; exit 1; }
+
+trap 'printf "\n\033[1;31m✗ Échec à la ligne %s (code %s). Corrigez le problème\n  signalé ci-dessus, puis relancez ce script : il reprend là où il s’est arrêté.\033[0m\n\n" "$LINENO" "$?" >&2' ERR
 
 # ─── Utilitaires communs ────────────────────────────────────────────────
 
@@ -134,10 +136,19 @@ preparer_macos() {
   info "Emacs"
   if brew list --cask emacs-plus-app >/dev/null 2>&1; then
     ok "emacs-plus-app déjà installé"
-  elif [ -d /Applications/Emacs.app ]; then
-    echec "Un Emacs.app installé hors Homebrew se trouve dans /Applications.
-  Mettez-le à la corbeille, puis relancez ce script."
   else
+    # Le cask pose Emacs.app ET « Emacs Client.app » : Homebrew refuse
+    # d'écraser l'une ou l'autre (restes d'une installation antérieure).
+    local app restes=()
+    for app in "/Applications/Emacs.app" "/Applications/Emacs Client.app"; do
+      [ -e "$app" ] && restes+=("$app")
+    done
+    if [ "${#restes[@]}" -gt 0 ]; then
+      printf '  %s\n' "${restes[@]}"
+      echec "Ces applications, installées hors Homebrew ou restes d'une installation
+  antérieure, empêchent l'installation d'Emacs. Mettez-les à la corbeille,
+  puis relancez ce script."
+    fi
     brew tap d12frosted/emacs-plus
     # Homebrew 6+ exige d'approuver les dépôts tiers ; sans effet avant.
     brew trust d12frosted/emacs-plus >/dev/null 2>&1 || true

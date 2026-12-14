@@ -348,11 +348,16 @@ etape_emacs() {
       hors_brew=1
       presents+=("/Applications/Emacs.app (installé hors Homebrew)")
     fi
+    if [ -e "/Applications/Emacs Client.app" ] && [ "${#presents[@]}" -eq 0 ]; then
+      presents+=("/Applications/Emacs Client.app (reste d'une installation antérieure)")
+    fi
     if [ "${#presents[@]}" -eq 0 ]; then ok "Emacs absent"; return; fi
     lister "${presents[@]}"
     confirmer "Retirer Emacs ?" o || return
     brew_retirer "${EMACS_BREW[@]}"
     [ "$hors_brew" -eq 1 ] && supprimer /Applications/Emacs.app
+    # Reste possible d'un cask emacs-plus-app retiré incomplètement
+    brew_present emacs-plus-app >/dev/null || supprimer "/Applications/Emacs Client.app"
     [ -n "$BREW" ] && "$BREW" untap d12frosted/emacs-plus >/dev/null 2>&1 &&
       ok "Dépôt d12frosted/emacs-plus retiré"
     supprimer "$HOME/Library/Caches/org.gnu.Emacs" \
