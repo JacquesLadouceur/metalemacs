@@ -235,11 +235,38 @@ param([switch]$Tout, [switch]$AvecGestionnaire)
         $bucketExtras = Test-Path (Join-Path $DossierScoop 'buckets\extras')
         if ($bucketExtras) { $presents += 'dépôt Scoop « extras » (s''il ne sert plus)' }
         if ($homeUtil -eq $env:USERPROFILE) { $presents += 'variable d''environnement HOME' }
+        # Un Emacs posé par winget ou l'installateur officiel (ancienne
+        # procédure du README) doit partir aussi.
+        $emacsSysteme = @("$env:ProgramFiles\Emacs", "${env:ProgramFiles(x86)}\Emacs" |
+            Where-Object { $_ -and (Test-Path -LiteralPath $_) })
+        foreach ($e in $emacsSysteme) { $presents += "$e (winget ou installateur officiel)" }
         if (-not $presents) { Ok 'Rien à retirer'; return }
         Lister $presents
         if (-not (Confirmer 'Retirer ces éléments ?' 'o')) { return }
 
         Scoop-Retirer $paquets
+        if ($emacsSysteme) {
+            # Programme installé pour tous les utilisateurs : Windows
+            # demandera une élévation (fenêtre UAC).
+            $winget = Get-Command winget -ErrorAction SilentlyContinue
+            if ($winget) {
+                $ErrorActionPreference = 'Continue'
+                winget uninstall -e --id GNU.Emacs --silent --accept-source-agreements
+                $ErrorActionPreference = 'Stop'
+            }
+            foreach ($e in $emacsSysteme) {
+                $desinst = Get-ChildItem -LiteralPath $e -Filter 'Uninstall*.exe' -ErrorAction SilentlyContinue |
+                    Select-Object -First 1
+                if ((Test-Path -LiteralPath $e) -and $desinst) {
+                    Start-Process -FilePath $desinst.FullName -ArgumentList '/S' -Verb RunAs -Wait
+                }
+                if (Test-Path -LiteralPath (Join-Path $e 'bin\emacs.exe')) {
+                    Reste "Emacs toujours présent dans $e : Paramètres > Applications > Emacs > Désinstaller"
+                } else {
+                    Ok "Emacs retiré de $e"
+                }
+            }
+        }
         if ($bucketExtras) {
             # Ne retirer « extras » que si plus aucune application n'en vient.
             $utilise = Get-ChildItem (Join-Path $DossierScoop 'apps') -Directory -ErrorAction SilentlyContinue |

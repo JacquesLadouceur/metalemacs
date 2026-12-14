@@ -177,6 +177,8 @@ OUTILS_BREW=(claude-code codex swi-prolog poppler ghostscript ripgrep ffmpeg
              drawio quarto miniconda autoconf automake pkg-config node)
 OUTILS_APT=(swi-prolog ghostscript poppler-utils libpoppler-dev autoconf automake
             ripgrep ffmpeg draw.io quarto nodejs npm)
+EMACS_BREW=(emacs-plus-app emacs-plus emacs-plus@29 emacs-plus@30 emacs-plus@31
+            emacs emacs-mac emacs-app)
 EMACS_APT=(emacs emacs-gtk emacs-pgtk emacs-nox emacs-lucid emacs-el
            emacs-common emacs-bin-common)
 PREREQUIS_APT=(fonts-noto fonts-firacode fonts-hack build-essential
@@ -336,16 +338,26 @@ etape_agents() {
 etape_emacs() {
   info "4. Emacs et prérequis posés par install.sh"
   if [ "$SYSTEME" = Darwin ]; then
-    if ! brew_present emacs-plus-app >/dev/null; then
-      ok "emacs-plus-app absent"
-      [ -d /Applications/Emacs.app ] &&
-        avert "Un Emacs.app installé hors Homebrew reste dans /Applications (non touché)."
-      return
+    # Toutes les voies d'installation courantes, pas seulement celle
+    # d'install.sh : un Emacs posé autrement doit partir aussi.
+    local presents=() n hors_brew=0
+    for n in "${EMACS_BREW[@]}"; do
+      brew_present "$n" >/dev/null && presents+=("$n (Homebrew)")
+    done
+    if [ -d /Applications/Emacs.app ] && [ "${#presents[@]}" -eq 0 ]; then
+      hors_brew=1
+      presents+=("/Applications/Emacs.app (installé hors Homebrew)")
     fi
-    confirmer "Retirer Emacs (emacs-plus-app) ?" o || return
-    brew_retirer emacs-plus-app
-    "$BREW" untap d12frosted/emacs-plus >/dev/null 2>&1 && ok "Dépôt d12frosted/emacs-plus retiré"
-    supprimer "$HOME/Library/Caches/org.gnu.Emacs" "$HOME/Library/Saved Application State/org.gnu.Emacs.savedState"
+    if [ "${#presents[@]}" -eq 0 ]; then ok "Emacs absent"; return; fi
+    lister "${presents[@]}"
+    confirmer "Retirer Emacs ?" o || return
+    brew_retirer "${EMACS_BREW[@]}"
+    [ "$hors_brew" -eq 1 ] && supprimer /Applications/Emacs.app
+    [ -n "$BREW" ] && "$BREW" untap d12frosted/emacs-plus >/dev/null 2>&1 &&
+      ok "Dépôt d12frosted/emacs-plus retiré"
+    supprimer "$HOME/Library/Caches/org.gnu.Emacs" \
+      "$HOME/Library/Saved Application State/org.gnu.Emacs.savedState"
+    [ -d /Applications/Emacs.app ] && reste "/Applications/Emacs.app est toujours présent"
   else
     local presents=()
     mapfile -t presents < <(apt_installes "${EMACS_APT[@]}" "${PREREQUIS_APT[@]}")
