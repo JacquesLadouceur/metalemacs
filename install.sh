@@ -152,7 +152,7 @@ preparer_macos() {
     brew tap d12frosted/emacs-plus
     # Homebrew 6+ exige d'approuver les dépôts tiers ; sans effet avant.
     brew trust d12frosted/emacs-plus >/dev/null 2>&1 || true
-    brew install --cask emacs-plus-app
+    HOMEBREW_NO_ASK=1 brew install --cask emacs-plus-app
   fi
   verifier_version_emacs /Applications/Emacs.app/Contents/MacOS/Emacs \
     "Mettez Emacs à jour : brew upgrade --cask emacs-plus-app"
