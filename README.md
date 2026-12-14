@@ -100,7 +100,7 @@ irm https://raw.githubusercontent.com/JacquesLadouceur/metalemacs/main/install.p
 
 Le script définit la variable `HOME`, autorise l'exécution des scripts locaux pour votre compte, puis installe [Scoop](https://scoop.sh), 7zip, Git et Emacs, et clone MetalEmacs. Aucun droit d'administrateur n'est requis.
 
-Fermer ensuite PowerShell, puis lancer Emacs depuis **menu Démarrer → Scoop Apps → Emacs**.
+Fermer ensuite PowerShell, puis lancer **Emacs** depuis le menu Démarrer. Selon la version de Windows, il apparaît directement dans la liste des applications ou dans un dossier **Scoop Apps**.
 
 > [!TIP]
 > **Un Emacs installé auparavant par `winget`** reste sur le poste, et le menu Démarrer peut lancer le mauvais. Le script le signale ; pour le retirer :

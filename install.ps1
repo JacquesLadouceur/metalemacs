@@ -192,7 +192,8 @@
 
   1. Fermez cette fenêtre PowerShell (HOME et SCOOP ne s'appliquent
      qu'aux nouvelles sessions).
-  2. Lancez Emacs : menu Démarrer > Scoop Apps > Emacs.
+  2. Lancez Emacs depuis le menu Démarrer (« Emacs », parfois rangé
+     dans un dossier « Scoop Apps »).
      Le premier démarrage télécharge les paquets : 5 à 15 minutes.
   3. Ouvrez ensuite l'Assistant pour installer les outils voulus
      (Miniconda, SWI-Prolog, Quarto, MSYS2 et epdfinfo, agents IA…).
