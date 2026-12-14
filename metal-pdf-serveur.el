@@ -17,6 +17,10 @@
 ;;                   que ce dépôt sert ce jour-là.  On ne la choisit
 ;;                   pas : c'est donc ELLE qui fait autorité, et le clone
 ;;                   straight du Lisp bascule sur le commit correspondant.
+;;                   Quand MSYS2 ne publie plus le paquet (« target not
+;;                   found »), le serveur est COMPILÉ dans MSYS2 depuis
+;;                   les sources du Lisp, comme ailleurs : c'est alors le
+;;                   Lisp qui fait autorité.
 ;;
 ;;   macOS, Linux  — le serveur est COMPILÉ depuis les sources du paquet
 ;;                   Lisp.  C'est donc le Lisp qui fait autorité, et
@@ -81,6 +85,40 @@ désinstallation la retire elle aussi.")
 
 (defconst metal-pdf-serveur-depot "https://github.com/vedang/pdf-tools"
   "Dépôt amont, interrogé pour résoudre une version en commit.")
+
+(defconst metal-pdf-serveur-paquets-compilation
+  '("base-devel"
+    ;; `base-devel' n'apporte plus autoconf ni automake (2026.11) :
+    ;; `autogen.sh' échouait sur « autoreconf: commande introuvable ».
+    "mingw-w64-ucrt-x86_64-autotools"
+    "mingw-w64-ucrt-x86_64-gcc"
+    "mingw-w64-ucrt-x86_64-pkgconf"
+    "mingw-w64-ucrt-x86_64-poppler"
+    "mingw-w64-ucrt-x86_64-libpng"
+    "mingw-w64-ucrt-x86_64-zlib"
+    ;; Windows n'a pas de <regex.h>.  Dans UCRT64, c'est libsystre qui le
+    ;; fournit (API POSIX au-dessus de TRE) ; il installe aussi l'alias
+    ;; libgnurx, qu'il faut lier explicitement (voir
+    ;; `metal-pdf-serveur--script-compilation').  Le paquet libgnurx
+    ;; n'existe pas dans cet environnement.
+    "mingw-w64-ucrt-x86_64-libsystre")
+  "Paquets MSYS2 nécessaires pour compiler epdfinfo dans l'environnement UCRT64.
+Servent quand le paquet du serveur n'est plus publié.  Poppler et ses
+DLL restent ensuite requis à l'exécution : le binaire compilé est posé
+dans ucrt64/bin, à côté d'elles.")
+
+(defvar metal-pdf-serveur-temoin-compilation
+  (expand-file-name ".epdfinfo-compile" user-emacs-directory)
+  "Témoin : sous Windows, le serveur en place a été compilé par MetalEmacs.
+Sa présence fait passer l'autorité du paquet MSYS2 au Lisp, comme sur
+macOS et Linux.  Un simple fichier, pour que le test reste gratuit :
+l'Assistant le consulte à chaque rendu, et interroger pacman y coûterait
+un sous-processus de plus.")
+
+(defun metal-pdf-serveur-compile-p ()
+  "Non-nil si, sous Windows, le serveur en place a été compilé localement."
+  (and (eq system-type 'windows-nt)
+       (file-exists-p metal-pdf-serveur-temoin-compilation)))
 
 (defvar metal-pdf-serveur-cache
   (expand-file-name ".epdfinfo-alignement" user-emacs-directory)
@@ -296,9 +334,11 @@ de l'utilisateur, jamais depuis l'affichage."
 
 (defun metal-pdf-serveur-pilote-par-le-serveur-p ()
   "Retourne non-nil là où le serveur est FOURNI plutôt que compilé.
-Sous Windows, MSYS2 impose sa version : elle fait autorité.  Ailleurs,
-le serveur est compilé depuis les sources du Lisp, qui fait autorité."
-  (eq system-type 'windows-nt))
+Sous Windows, MSYS2 impose sa version : elle fait autorité — sauf si le
+serveur a dû être compilé faute de paquet publié.  Ailleurs, le serveur
+est compilé depuis les sources du Lisp, qui fait autorité."
+  (and (eq system-type 'windows-nt)
+       (not (metal-pdf-serveur-compile-p))))
 
 (defun metal-pdf-serveur-version-visee ()
   "Version de pdf-tools que cette machine doit viser."
@@ -446,7 +486,8 @@ visée est celle de référence ou celle du cache."
          (installee (and pilote (metal-pdf-serveur-version-installee)))
          (v (or installee metal-pdf-version-attendue)))
     (cond
-     ((and pilote (not (metal-pdf-serveur-msys2-present-p)))
+     ((and (eq system-type 'windows-nt)
+           (not (metal-pdf-serveur-msys2-present-p)))
       (cons 'sans-msys2 nil))
      ((and pilote (null installee)) (cons 'absent nil))
      ((and (not pilote)
@@ -515,7 +556,7 @@ s'ouvrent dans doc-view, barre d'outils absente, option inconnue du
 serveur.  Fait le geste adapté à la plateforme — aligner le Lisp sur le
 serveur fourni, ou recompiler le serveur depuis les sources du Lisp."
   (interactive)
-  (if (metal-pdf-serveur-pilote-par-le-serveur-p)
+  (if (eq system-type 'windows-nt)
       (cond
        ((progn
           ;; Le serveur peut être là depuis une session précédente sans que
@@ -524,6 +565,9 @@ serveur fourni, ou recompiler le serveur depuis les sources du Lisp."
           (metal-pdf-serveur-brancher-programme)
           (not (metal-pdf-serveur-msys2-present-p)))
         (user-error "MSYS2 requis — installez-le depuis l'Assistant"))
+       ;; Pas de paquet (jamais installé, ou serveur compilé faute de
+       ;; paquet publié) : l'installation choisit d'elle-même entre le
+       ;; paquet et la compilation.
        ((not (metal-pdf-serveur-version-installee))
         (metal-pdf-serveur-installer))
        ;; Serveur PLUS ANCIEN que la référence : on le met à jour plutôt
@@ -825,7 +869,7 @@ Asynchrone : pacman télécharge plusieurs dizaines de paquets.  À la fin,
 le Lisp bascule sur le commit correspondant à la version obtenue —
 l'accord est donc acquis sans autre intervention."
   (interactive)
-  (unless (metal-pdf-serveur-pilote-par-le-serveur-p)
+  (unless (eq system-type 'windows-nt)
     (user-error "Ici le serveur se compile : utilisez Réparer"))
   (let ((pacman (metal-pdf-serveur--pacman)))
     (unless pacman
@@ -846,7 +890,7 @@ l'accord est donc acquis sans autre intervention."
      (lambda () (metal-pdf-serveur--installer-paquet pacman)))))
 
 (defun metal-pdf-serveur--installer-paquet (pacman)
-  "Met MSYS2 à jour puis installe le paquet du serveur, avec PACMAN.
+  "Met MSYS2 à jour puis installe le serveur, avec PACMAN.
 
 TROIS appels séparés, enchaînés par les sentinelles.  Ils étaient réunis
 par un `&&' dans une chaîne de shell : c'est ce passage par cmd.exe qui
@@ -862,7 +906,12 @@ signature de sa propre mise à jour.
 Puis `-Syu' plutôt que `-Sy' : synchroniser les dépôts sans mettre à jour
 les paquets installés est la mise à jour partielle que la documentation
 de MSYS2 déconseille — elle laisse des dépendances incohérentes que
-l'installation suivante paie."
+l'installation suivante paie.
+
+Les dépôts une fois à jour, on regarde si MSYS2 publie encore le paquet
+du serveur.  S'il le publie, on l'installe ; sinon — il l'a retiré en
+décembre 2026, après la variante mingw64 —, on compile epdfinfo depuis
+les sources du Lisp (`metal-pdf-serveur--compiler')."
   (message "📦 Installation du serveur epdfinfo (plusieurs minutes)...")
   ;; `--disable-download-timeout' : pacman abandonne par défaut un
   ;; téléchargement lent au bout de dix secondes, ce qui suffit à faire
@@ -870,16 +919,6 @@ l'installation suivante paie."
   (let* ((trousseau '("-Sy" "--needed" "--noconfirm"
                       "--disable-download-timeout" "msys2-keyring"))
          (maj '("-Syu" "--noconfirm" "--disable-download-timeout"))
-         (pose (list "-S" "--needed" "--noconfirm" "--disable-download-timeout"
-                     metal-pdf-serveur-paquet-msys2))
-         ;; Une variante ancienne (mingw64) déjà présente est retirée une
-         ;; fois la nouvelle posée : deux epdfinfo côte à côte, c'est deux
-         ;; versions possibles et un diagnostic de plus à faire.
-         (anciennes (cl-remove metal-pdf-serveur-paquet-msys2
-                               (mapcar #'car
-                                       (metal-pdf-serveur--variantes-installees))
-                               :test #'equal))
-         (retrait (and anciennes (append '("-R" "--noconfirm") anciennes)))
          (tampon (metal-pdf-serveur--console "epdfinfo Install" pacman nil))
          (nom (buffer-name tampon)))
     (display-buffer tampon)
@@ -888,35 +927,186 @@ l'installation suivante paie."
      ;; à jour que le cœur (runtime, pacman) et s'arrête là ; le second
      ;; fait le reste.  Sur un MSYS2 à jour, le second ne fait rien.
      "epdfinfo-install" tampon pacman
-     (delq nil (list trousseau maj maj pose retrait))
+     (list trousseau maj maj)
+     (lambda (code)
+       (cond
+        ((/= code 0)
+         (metal-pdf-serveur--echec-installation tampon nom pacman))
+        ((metal-pdf-serveur--paquet-publie-p pacman)
+         (metal-pdf-serveur--poser-paquet pacman tampon nom))
+        (t
+         (metal-pdf-serveur--ecrire-console
+          tampon
+          (format "\n%s n'est plus publié par MSYS2 : compilation d'epdfinfo depuis les sources de pdf-tools.\n"
+                  metal-pdf-serveur-paquet-msys2))
+         (metal-pdf-serveur--compiler pacman tampon nom)))))))
+
+(defun metal-pdf-serveur--ecrire-console (tampon texte)
+  "Ajoute TEXTE, marqué comme écho, à la fin de TAMPON."
+  (when (buffer-live-p tampon)
+    (with-current-buffer tampon
+      (let ((inhibit-read-only t))
+        (goto-char (point-max))
+        (insert (propertize texte 'metal-console-echo t))))))
+
+(defun metal-pdf-serveur--paquet-publie-p (pacman)
+  "Non-nil si les dépôts de MSYS2 publient le paquet du serveur.
+À appeler après une synchronisation (`-Sy') : `-Si' ne lit que les bases
+locales, sans réseau."
+  (= 0 (call-process pacman nil nil nil "-Si" metal-pdf-serveur-paquet-msys2)))
+
+(defun metal-pdf-serveur--echec-installation (tampon nom pacman)
+  "Traite l'échec d'une étape d'installation, sortie dans TAMPON nommé NOM."
+  ;; Autoréparation : diagnostic, remède, nouvel essai — sans question.
+  ;; Le repli sur l'ancien signalement ne sert que si `metal-deps.el'
+  ;; n'est pas chargé.
+  (if (fboundp 'metal-deps-msys2-traiter-echec)
+      (metal-deps-msys2-traiter-echec
+       tampon
+       (lambda () (metal-pdf-serveur--installer-paquet pacman)))
+    (metal-pdf-serveur--signaler-echec tampon nom))
+  (metal-pdf-serveur--rafraichir-assistant))
+
+(defun metal-pdf-serveur--installation-reussie ()
+  "Remet à zéro les drapeaux d'échec après une installation réussie."
+  (setq metal-pdf-serveur-signatures-refusees nil)
+  (when (boundp 'metal-deps-msys2-dernier-echec)
+    (setq metal-deps-msys2-dernier-echec nil))
+  (metal-pdf-serveur-invalider-etat))
+
+(defun metal-pdf-serveur--poser-paquet (pacman tampon nom)
+  "Installe le paquet MSYS2 du serveur, puis aligne le Lisp sur sa version."
+  ;; Un serveur compilé auparavant occupe ucrt64/bin/epdfinfo.exe : pacman
+  ;; refuserait d'écraser un fichier qui n'appartient à aucun paquet.  Le
+  ;; paquet redevient l'autorité.
+  (when (metal-pdf-serveur-compile-p)
+    (ignore-errors (delete-file (metal-pdf-serveur--exe-compile)))
+    (ignore-errors (delete-file metal-pdf-serveur-temoin-compilation)))
+  (let* ((pose (list "-S" "--needed" "--noconfirm" "--disable-download-timeout"
+                     metal-pdf-serveur-paquet-msys2))
+         ;; Une variante ancienne (mingw64) déjà présente est retirée une
+         ;; fois la nouvelle posée : deux epdfinfo côte à côte, c'est deux
+         ;; versions possibles et un diagnostic de plus à faire.
+         (anciennes (cl-remove metal-pdf-serveur-paquet-msys2
+                               (mapcar #'car
+                                       (metal-pdf-serveur--variantes-installees))
+                               :test #'equal))
+         (retrait (and anciennes (append '("-R" "--noconfirm") anciennes))))
+    (metal-pdf-serveur--enchainer
+     "epdfinfo-install" tampon pacman
+     (delq nil (list pose retrait))
      (lambda (code)
        (if (/= code 0)
-           ;; Autoréparation : diagnostic, remède, nouvel essai — sans
-           ;; question.  Le repli sur l'ancien signalement ne sert que si
-           ;; `metal-deps.el' n'est pas chargé.
-           (if (fboundp 'metal-deps-msys2-traiter-echec)
-               (metal-deps-msys2-traiter-echec
-                tampon
-                (lambda () (metal-pdf-serveur--installer-paquet pacman)))
-             (metal-pdf-serveur--signaler-echec tampon nom))
+           (metal-pdf-serveur--echec-installation tampon nom pacman)
          (metal-pdf-serveur--conclure tampon 0 "" "")
-         (setq metal-pdf-serveur-signatures-refusees nil)
-         (when (boundp 'metal-deps-msys2-dernier-echec)
-           (setq metal-deps-msys2-dernier-echec nil))
-         (metal-pdf-serveur-invalider-etat)
+         (metal-pdf-serveur--installation-reussie)
          (metal-pdf-serveur-brancher-programme)
          (let ((v (metal-pdf-serveur-version-installee)))
            (if (null v)
                (message "❌ Paquet installé mais version illisible")
              (metal-pdf-serveur-aligner-straight)
              (message "✅ Serveur %s installé. %s" v
-                      (metal-pdf-serveur--bilan-alignement v)))))
-       (metal-pdf-serveur--rafraichir-assistant)))))
+                      (metal-pdf-serveur--bilan-alignement v))))
+         (metal-pdf-serveur--rafraichir-assistant))))))
+
+;;; --- Compilation sous Windows (paquet non publié) ------------------------
+
+(defun metal-pdf-serveur--exe-compile ()
+  "Emplacement du serveur compilé : ucrt64/bin, à côté de ses DLL."
+  (expand-file-name "ucrt64/bin/epdfinfo.exe" (metal-pdf-serveur-msys2-racine)))
+
+(defun metal-pdf-serveur--script-compilation (source)
+  "Commande bash qui compile epdfinfo dans SOURCE et le pose dans /ucrt64/bin.
+SOURCE est un chemin Windows ; `cygpath' le convertit, ce qui règle
+d'un coup les lecteurs, les barres et les espaces."
+  (format (concat "set -e; cd \"$(cygpath -u '%s')\"; "
+                  "./autogen.sh; ./configure -q LIBS=-lgnurx; make -s; "
+                  "cp -f epdfinfo.exe /ucrt64/bin/epdfinfo.exe; "
+                  "echo; echo \"epdfinfo compilé : /ucrt64/bin/epdfinfo.exe\"")
+          (replace-regexp-in-string "'" "'\\\\''" source)))
+
+(defun metal-pdf-serveur--compiler (pacman tampon nom)
+  "Compile epdfinfo dans MSYS2 (UCRT64) depuis le clone straight de pdf-tools.
+
+Quatre temps :
+1. le clone straight est aligné sur le commit de référence — c'est lui
+   qui fera autorité, comme sur macOS et Linux ;
+2. la chaîne de compilation et Poppler sont installés par pacman ;
+3. les sources du serveur sont COPIÉES hors du clone avant compilation :
+   compiler sur place salirait le dépôt de fichiers générés, que straight
+   prendrait ensuite pour des modifications locales ;
+4. bash, en environnement UCRT64, exécute autogen, configure et make, et
+   pose epdfinfo.exe dans ucrt64/bin, à côté de ses DLL."
+  (metal-pdf-serveur-aligner-straight)
+  (let* ((depot (car (metal-pdf-serveur--dossiers-straight)))
+         (sources (expand-file-name "server" depot))
+         (copie (expand-file-name "metal-epdfinfo-build" temporary-file-directory))
+         (bash (expand-file-name "usr/bin/bash.exe" (metal-pdf-serveur-msys2-racine)))
+         (outils (append '("-S" "--needed" "--noconfirm" "--disable-download-timeout")
+                         metal-pdf-serveur-paquets-compilation)))
+    (cond
+     ((not (file-directory-p sources))
+      (metal-pdf-serveur--conclure
+       tampon 1 ""
+       "❌ Sources de pdf-tools introuvables — redémarrez Emacs, puis réessayez. Voir %s")
+      (metal-pdf-serveur--rafraichir-assistant))
+     ((not (file-executable-p bash))
+      (metal-pdf-serveur--conclure tampon 1 "" "❌ bash de MSYS2 introuvable. Voir %s")
+      (metal-pdf-serveur--rafraichir-assistant))
+     (t
+      (message "🔧 Compilation du serveur epdfinfo (plusieurs minutes)...")
+      (metal-pdf-serveur--enchainer
+       "epdfinfo-install" tampon pacman (list outils)
+       (lambda (code)
+         (if (/= code 0)
+             (metal-pdf-serveur--echec-installation tampon nom pacman)
+           (when (file-directory-p copie) (delete-directory copie t))
+           (copy-directory sources copie nil t t)
+           (let ((script (metal-pdf-serveur--script-compilation copie)))
+             (metal-pdf-serveur--ecrire-console
+              tampon (format "\n$ %s -lc %s\n" bash script))
+             ;; MSYSTEM choisit l'environnement (gcc et Poppler d'UCRT64) ;
+             ;; CHERE_INVOKING garde bash dans le dossier courant au lieu
+             ;; de le ramener au HOME de MSYS2.
+             (let ((process-environment
+                    (append '("MSYSTEM=UCRT64" "CHERE_INVOKING=1")
+                            process-environment)))
+               (metal-pdf-serveur--lancer
+                "epdfinfo-build" tampon bash (list "-lc" script)
+                (lambda (code)
+                  (ignore-errors (delete-directory copie t))
+                  (if (or (/= code 0)
+                          (not (file-executable-p (metal-pdf-serveur--exe-compile))))
+                      (metal-pdf-serveur--conclure
+                       tampon (if (= code 0) 1 code) ""
+                       "❌ Échec de la compilation d'epdfinfo. Voir %s")
+                    (metal-pdf-serveur--conclure tampon 0 "" "")
+                    (metal-pdf-serveur--installation-reussie)
+                    (ignore-errors
+                      (let ((coding-system-for-write 'utf-8-unix))
+                        (write-region "compilé depuis les sources de pdf-tools\n"
+                                      nil metal-pdf-serveur-temoin-compilation
+                                      nil 'silencieux)))
+                    (metal-pdf-serveur-noter-construction)
+                    (metal-pdf-serveur-brancher-programme)
+                    (metal-pdf-serveur-invalider-etat)
+                    (message "✅ Serveur epdfinfo compilé (pdf-tools %s)."
+                             metal-pdf-version-attendue))
+                  (metal-pdf-serveur--rafraichir-assistant))))))))))))
 
 ;;;###autoload
-(defun metal-pdf-serveur-desinstaller ()
+(cl-defun metal-pdf-serveur-desinstaller ()
   "Retire le paquet MSYS2 fournissant le serveur epdfinfo."
   (interactive)
+  (when (metal-pdf-serveur-compile-p)
+    (when (yes-or-no-p
+           "Retirer le serveur epdfinfo compilé ? Les PDF passeront à doc-view ")
+      (ignore-errors (delete-file (metal-pdf-serveur--exe-compile)))
+      (ignore-errors (delete-file metal-pdf-serveur-temoin-compilation))
+      (setq pdf-info-epdfinfo-program nil)
+      (metal-pdf-serveur--rafraichir-assistant)
+      (message "✅ Serveur epdfinfo retiré — les PDF s'ouvriront dans doc-view"))
+    (cl-return-from metal-pdf-serveur-desinstaller))
   (let ((pacman (metal-pdf-serveur--pacman)))
     (unless pacman (user-error "MSYS2 introuvable"))
     (unless (metal-pdf-serveur-version-installee)

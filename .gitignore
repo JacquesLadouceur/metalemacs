@@ -81,3 +81,7 @@ metal-prefs.el
 
 # ---- Historique des requêtes Prolog (propre à chacun) ----
 prolog-historique
+
+# ---- Serveur epdfinfo : état local (sinon effacé par « git clean » à chaque mise à jour) ----
+.epdfinfo-alignement
+.epdfinfo-compile
