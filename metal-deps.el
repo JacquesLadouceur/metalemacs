@@ -513,7 +513,12 @@ Deux réserves, qui protègent le travail en cours :
        (when (and (window-live-p fenetre)
                   (not (active-minibuffer-window))
                   (not (bound-and-true-p metal-deps--installation-en-cours)))
-         (select-window fenetre))))))
+         (select-window fenetre)
+         ;; Le point doit être là où la réponse sera lue : à la marque du
+         ;; processus.  Un tampon de `compile' s'ouvre le point en tête,
+         ;; et ce qu'on tape s'insérerait loin de l'invite.
+         (let ((proc (get-buffer-process tp)))
+           (goto-char (if (process-live-p proc) (process-mark proc) (point-max)))))))))
 
 (defun metal-console-brancher (proc &optional etiquette)
   "Branche PROC sur la mécanique de console : tampon vidé, affiché, filtré.
@@ -540,7 +545,10 @@ aucune raison d'arbitrer.  `HOMEBREW_ASK' est vidée séparément : c'est
 elle qui commande l'invite « Do you want to proceed with the
 installation? [y/n] » affichée avant la mise à niveau des dépendances, et
 `NONINTERACTIVE' ne la neutralise pas.  Homebrew tient une variable vide
-pour absente.  Les deux dernières épargnent une mise à jour complète du
+pour absente.  Depuis que Homebrew pose cette question PAR DÉFAUT dès
+qu'une formule tire des dépendances (« brew install node »), vider
+`HOMEBREW_ASK' ne suffit plus : `HOMEBREW_NO_ASK=1' la désactive
+explicitement.  Les deux dernières épargnent une mise à jour complète du
 dépôt et les rappels d'environnement à chaque installation.  Sans effet sur une commande qui
 n'appelle pas `brew', et jamais appliquée sous Windows, où la syntaxe
 « VAR=1 commande » n'existe pas.
@@ -550,7 +558,7 @@ commande : elles valent ainsi pour toute une chaîne comme
 « brew uninstall X && brew autoremove »."
   (if (and (not (eq system-type 'windows-nt))
            (string-match-p "\\_<brew\\_>" commande))
-      (concat "export NONINTERACTIVE=1 HOMEBREW_NO_AUTO_UPDATE=1 "
+      (concat "export NONINTERACTIVE=1 HOMEBREW_NO_ASK=1 HOMEBREW_NO_AUTO_UPDATE=1 "
               "HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_ASK= ; " commande)
     commande))
 
@@ -1756,8 +1764,17 @@ même logique que early-init.el).  Ailleurs, vérifie simplement le PATH."
                (file-exists-p (expand-file-name "scoop/apps/miniconda3/current" (getenv "USERPROFILE")))))))
 
 (defun metal-deps--quarto-present-p ()
-  "Retourne t si Quarto est installé."
-  (not (null (executable-find "quarto"))))
+  "Retourne t si Quarto est installé.
+Sur macOS, regarde aussi le bundle /Applications/quarto : le .pkg (que
+le cask Homebrew délègue à `installer') n'expose `quarto' que par un
+lien dans /usr/local/bin, dossier qu'il crée au besoin et qu'Emacs
+n'avait alors aucune raison d'avoir dans `exec-path'.  Le dossier bin
+du bundle est ajouté au PATH de la session, pour que Quarto soit
+utilisable aussitôt, sans redémarrer Emacs."
+  (or (not (null (executable-find "quarto")))
+      (and (eq system-type 'darwin)
+           (file-executable-p "/Applications/quarto/bin/quarto")
+           (metal-deps--ajouter-au-path "/Applications/quarto/bin"))))
 
 (defun metal-deps--swipl-present-p ()
   "Retourne t si SWI-Prolog est installé.
@@ -4782,7 +4799,15 @@ d'un clic, on peint d'abord un écran d'attente et la détection part sur
 un timer : la fenêtre s'ouvre tout de suite au lieu de faire patienter
 devant un Emacs figé."
   (interactive (list t))
-  (when forcer (metal-deps--cache-vider))
+  (when forcer
+    ;; Un installateur lancé dans Terminal.app (.pkg, cask à stanza
+    ;; `pkg') peut avoir CRÉÉ l'un de ces dossiers après le lancement ;
+    ;; `metal-deps--ajouter-au-path' ignore un dossier absent, il faut
+    ;; donc le reproposer au moment de relire le système.
+    (when (eq system-type 'darwin)
+      (dolist (d '("/usr/local/bin" "/opt/homebrew/bin"))
+        (metal-deps--ajouter-au-path d)))
+    (metal-deps--cache-vider))
   (if (or metal-deps--cache-chaud (not (eq system-type 'windows-nt)))
       (metal-deps--rendre-etat)
     ;; Cache froid sous Windows : afficher, puis détecter.
