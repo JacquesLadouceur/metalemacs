@@ -396,5 +396,60 @@ Utilisé comme valeur dans `auto-mode-alist' ; évalué à chaque ouverture."
   (define-key doc-view-mode-map (kbd "<up>")   #'doc-view-previous-page)
   (define-key doc-view-mode-map (kbd "<down>") #'doc-view-next-page))
 
+;; --- Liens d'un PDF vers des fichiers locaux ---------------------------
+;;
+;; Quarto/LaTeX écrivent un lien Markdown [Cours 4-5.py](./Cours%204-5.py)
+;; comme une URI « ./Cours%204-5.py ».  Au clic, pdf-tools confie toute
+;; URI à Org (`pdf-links-browse-uri-default'), qui l'ouvre telle quelle :
+;; Emacs créait un fichier vide nommé « Cours%204-5.py ».
+;; Ici : une adresse web (https:, mailto:…) part au navigateur ; une
+;; adresse locale (relative, absolue ou file:) est décodée (%20 → espace,
+;; %C3%A9 → é), résolue par rapport au dossier du PDF, puis ouverte dans
+;; la fenêtre même du PDF (le PDF reste dans son onglet).
+
+(require 'url-util)
+
+(defun metal-pdf--chemin-lien (adresse)
+  "Chemin local décodé d'ADRESSE, relatif au dossier du PDF courant."
+  (let* ((brut (if (string-match "\\`file:\\(?://\\)?\\(.*\\)\\'" adresse)
+                   (match-string 1 adresse)
+                 adresse))
+         (decode (lambda (s) (decode-coding-string (url-unhex-string s) 'utf-8)))
+         (chemin (expand-file-name (funcall decode brut))))
+    ;; Une ancre (#…) ou une requête (?…) ne fait pas partie du nom,
+    ;; sauf si le fichier porte réellement ce nom.
+    (if (and (not (file-exists-p chemin))
+             (string-match "[#?]" brut))
+        (expand-file-name (funcall decode (substring brut 0 (match-beginning 0))))
+      chemin)))
+
+(defun metal-pdf-ouvrir-lien (uri)
+  "Ouvrir l'URI d'un lien de PDF : navigateur pour le web, Emacs pour un fichier."
+  (let ((adresse (string-trim uri)))
+    (if (and (not (string-prefix-p "file:" adresse))
+             ;; Schéma d'au moins deux lettres : « C:/… » reste un chemin.
+             (string-match-p "\\`[[:alpha:]][[:alnum:]+.-]+:" adresse))
+        (browse-url adresse)
+      (let ((fichier (metal-pdf--chemin-lien adresse)))
+        (unless (file-exists-p fichier)
+          (user-error "Fichier introuvable : %s" (abbreviate-file-name fichier)))
+        (metal-pdf--afficher-ici (find-file-noselect fichier))))))
+
+(defun metal-pdf--afficher-ici (tampon)
+  "Afficher TAMPON dans la fenêtre du PDF courant, à la place du PDF.
+Le PDF reste ouvert dans son onglet.  `switch-to-buffer' avec
+FORCE-SAME-WINDOW contourne le routage de `display-buffer-alist', qui
+enverrait sinon le programme dans une autre fenêtre ; si la fenêtre ne
+peut pas changer de tampon (fenêtre dédiée), on revient au routage."
+  (let ((fenetre (or (get-buffer-window (current-buffer))
+                     (selected-window))))
+    (select-window fenetre)
+    (condition-case nil
+        (switch-to-buffer tampon nil t)
+      (error (pop-to-buffer tampon)))))
+
+(with-eval-after-load 'pdf-links
+  (setq pdf-links-browse-uri-function #'metal-pdf-ouvrir-lien))
+
 (provide 'metal-pdf)
 ;;; metal-pdf.el ends here

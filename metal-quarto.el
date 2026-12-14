@@ -1288,6 +1288,27 @@ bien les fichiers Markdown ordinaires que Quarto."
 ;; Activer cette barre pour tous les fichiers Markdown (.md et .qmd)
 (add-hook 'markdown-mode-hook #'metal-quarto-header-line)
 
+;; --- Liens vers des fichiers locaux : décodage des %XX ------------------
+;;
+;; Un lien Markdown encode les espaces et les accents de son adresse :
+;; [Cours 4-5.py](./Cours%204-5.py).  Pandoc et les lecteurs PDF le
+;; décodent, mais `markdown-follow-link-at-point' (C-c C-o, clic) passe
+;; l'adresse telle quelle à `find-file' : Emacs ouvrait alors un fichier
+;; vide nommé « Cours%204-5.py ».  On décode l'adresse avant l'ouverture
+;; (%20 → espace, %C3%A9 → é).  Les URL complètes (https://…) ne passent
+;; pas par ici : markdown-mode les envoie au navigateur.
+
+(require 'url-util)
+
+(defun metal-quarto-traduire-lien (fichier)
+  "Décoder l'adresse locale FICHIER d'un lien Markdown (%20, %C3%A9…)."
+  (if (string-match-p "%[[:xdigit:]]\\{2\\}" fichier)
+      (decode-coding-string (url-unhex-string fichier) 'utf-8)
+    fichier))
+
+(with-eval-after-load 'markdown-mode
+  (setq markdown-translate-filename-function #'metal-quarto-traduire-lien))
+
 ;; Complétion des clés de citation après un « @ »
 (add-hook 'markdown-mode-hook #'metal-quarto--activer-citar)
 

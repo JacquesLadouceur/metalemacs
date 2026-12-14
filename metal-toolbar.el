@@ -204,7 +204,7 @@ Permet de répartir l'espacement de manière symétrique haut/bas."
   :type 'color
   :group 'metal-toolbar)
 
-(defcustom metal-toolbar-button-padding 2
+(defcustom metal-toolbar-button-padding 1
   "Nombre d'espaces ajoutés de chaque côté de l'icône dans un bouton.
 Augmenter pour aérer la barre d'outils horizontalement."
   :type 'integer
@@ -216,6 +216,20 @@ La barre commence par défaut à l'aplomb du code (juste après la gouttière
 des numéros de ligne), grâce à un espace `:align-to'.  Ce réglage ajoute,
 le cas échéant, quelques espaces supplémentaires au-delà de cet alignement.
 0 = la première icône démarre exactement où commence le texte."
+  :type 'integer
+  :group 'metal-toolbar)
+
+(defcustom metal-toolbar-separateurs-visibles nil
+  "Si non nil, les groupes de boutons sont séparés par un trait vertical.
+Si nil (défaut), le séparateur devient un simple espace élargi
+\(`metal-toolbar-separateur-espace' unités) : les groupes restent
+distincts sans trait."
+  :type 'boolean
+  :group 'metal-toolbar)
+
+(defcustom metal-toolbar-separateur-espace 2
+  "Largeur, en unités d'espace, d'un séparateur sans trait.
+S'ajoute à l'espace ordinaire entre deux boutons."
   :type 'integer
   :group 'metal-toolbar)
 
@@ -304,10 +318,14 @@ texte, des espaces ordinaires."
 (defun metal-toolbar-separator (&optional char)
   "Séparateur vertical entre groupes de boutons.
 CHAR peut surcharger le caractère utilisé (défaut : \"|\").
+Si `metal-toolbar-separateurs-visibles' est nil (défaut), le séparateur
+n'est qu'un espace élargi, sans trait.
 Le séparateur reçoit la même hauteur (taille des icônes) et un décalage
 vertical cohérent avec les autres boutons : `metal-toolbar-char-raise-image'
 quand les icônes sont des images (elles ne flottent pas), sinon
 `metal-toolbar-char-raise' (mode texte)."
+  (if (not metal-toolbar-separateurs-visibles)
+      (metal-toolbar--blanc metal-toolbar-separateur-espace)
   (let* ((h (/ (metal-toolbar-emoji-size) 100.0))
          (mode-image (and (fboundp 'metal-icones-disponible-p)
                           (metal-icones-disponible-p)))
@@ -324,7 +342,7 @@ quand les icônes sont des images (elles ne flottent pas), sinon
                     (metal-toolbar--blanc 1)))
      ((and r (not (zerop r)))
       (propertize s 'display `((raise ,r))))
-     (t s))))
+     (t s)))))
 
 (cl-defun metal-toolbar-emoji (emoji &key height color raise)
   "Retourne un EMOJI Unicode propertize pour la header-line.

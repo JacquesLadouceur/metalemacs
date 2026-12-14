@@ -10,6 +10,12 @@
 --   Contenu **Markdown** normal ici.
 --   :::
 --
+-- Alignement du texte (le Markdown reste interprété à l'intérieur) :
+--   :::{.center}           ← centré (aussi .centre)
+--   **La commande « est » : =**
+--   :::
+--   :::{.droite} … :::     ← aligné à droite (aussi .right)
+--
 -- Rendu :
 --   PDF / Beamer (LaTeX) → environnements tcolorbox (metal-tcolorbox.sty)
 --   HTML, Word, etc.      → callouts Quarto natifs, avec leur titre
@@ -50,9 +56,53 @@ local function sortie_html()
   return FORMAT:match("html") ~= nil
 end
 
+-- ── Alignement : :::{.center} / :::{.droite} ───────────────────────────
+-- Pandoc n'a pas d'alignement natif du texte en LaTeX/Beamer : un Div
+-- y est ignoré, et un \begin{center} écrit à la main est du LaTeX brut
+-- où le Markdown n'est plus interprété.  Ici, le contenu reste du
+-- Markdown (gras, code, liens…) et seul l'environnement est brut.
+--   LaTeX / Beamer → center ou flushright
+--   HTML           → style text-align
+--   autres formats → contenu seul
+
+local alignements = {
+  center = { latex = "center",     css = "center" },
+  centre = { latex = "center",     css = "center" },
+  droite = { latex = "flushright", css = "right" },
+  right  = { latex = "flushright", css = "right" },
+}
+
+local function aligner(el)
+  for _, class in ipairs(el.classes) do
+    local a = alignements[class]
+    if a then
+      if sortie_latex() then
+        local blocks = { pandoc.RawBlock("latex", "\\begin{" .. a.latex .. "}") }
+        for _, b in ipairs(el.content) do blocks[#blocks + 1] = b end
+        blocks[#blocks + 1] = pandoc.RawBlock("latex", "\\end{" .. a.latex .. "}")
+        return blocks
+      end
+      if sortie_html() then
+        local classes = el.classes:filter(function (c) return c ~= class end)
+        local style = "text-align: " .. a.css .. ";"
+        if el.attributes["style"] then
+          style = el.attributes["style"] .. " " .. style
+        end
+        el.attributes["style"] = style
+        return pandoc.Div(el.content,
+          pandoc.Attr(el.identifier, classes, el.attributes))
+      end
+      return el.content
+    end
+  end
+  return nil
+end
+
 -- ── Encadrés ────────────────────────────────────────────────────────────
 
 function Div(el)
+  local aligne = aligner(el)
+  if aligne then return aligne end
   for _, class in ipairs(el.classes) do
     local defaut = box_classes[class]
     if defaut then
