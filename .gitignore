@@ -85,3 +85,4 @@ prolog-historique
 # ---- Serveur epdfinfo : état local (sinon effacé par « git clean » à chaque mise à jour) ----
 .epdfinfo-alignement
 .epdfinfo-compile
+recentf.eld

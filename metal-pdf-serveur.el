@@ -1242,6 +1242,112 @@ En cas d'échec, se rabat sur MSYS2 s'il est présent."
             metal-pdf-serveur-codage-windows)))))
      metal-pdf-serveur-codage-windows)))
 
+(defconst metal-pdf-serveur-depot-gh "JacquesLadouceur/metalemacs"
+  "Le dépôt MetalEmacs, sous la forme qu'attend GitHub CLI.")
+
+(defun metal-pdf-serveur--publier-archive (zip tampon)
+  "Publie ZIP comme release GitHub et pousse son empreinte.
+La sortie va dans TAMPON.  Sans GitHub CLI authentifié, se contente
+d'indiquer les gestes manuels."
+  (let* ((sha (metal-pdf-serveur--sha256-fichier zip))
+         (ligne (format "(defconst metal-pdf-archive-windows-sha256 \"%s\"" sha))
+         (gh (executable-find "gh"))
+         (balise (format "epdfinfo-%s" metal-pdf-version-attendue)))
+    (kill-new ligne)
+    (if (or (null gh) (/= 0 (call-process gh nil nil nil "auth" "status")))
+        (progn
+          (metal-pdf-serveur--ecrire-console
+           tampon
+           (format (concat "\nÀ faire :\n"
+                           "  1. Publier %s comme release GitHub, balise %s\n"
+                           "     (%s/releases/new).\n"
+                           "  2. Dans metal-pdf-version.el, reporter (copié dans le presse-papiers) :\n"
+                           "     %s\n\n"
+                           "Pour que ces deux gestes se fassent seuls la prochaine fois, dans PowerShell :\n"
+                           "     scoop install gh\n"
+                           "     gh auth login\n")
+                   zip balise metal-pdf-serveur-depot-metalemacs ligne))
+          (metal-pdf-serveur--conclure
+           tampon 0 "✅ Archive fabriquée — empreinte copiée dans le presse-papiers" ""))
+      ;; Release existante (archive refaite pour la même version) : on
+      ;; remplace le fichier plutôt que d'échouer sur « already exists ».
+      (let* ((existe (= 0 (call-process gh nil nil nil "release" "view" balise
+                                        "--repo" metal-pdf-serveur-depot-gh)))
+             (args (if existe
+                       (list "release" "upload" balise zip "--clobber"
+                             "--repo" metal-pdf-serveur-depot-gh)
+                     (list "release" "create" balise zip
+                           "--repo" metal-pdf-serveur-depot-gh
+                           "--title" (format "Serveur epdfinfo %s pour Windows"
+                                             metal-pdf-version-attendue)
+                           "--notes" (format (concat "Archive autonome du serveur epdfinfo "
+                                                     "(pdf-tools %s) et de ses DLL, installée "
+                                                     "automatiquement par l'Assistant de MetalEmacs. "
+                                                     "Sources : https://github.com/vedang/pdf-tools (v%s).")
+                                             metal-pdf-version-attendue
+                                             metal-pdf-version-attendue)
+                           ;; Release technique : elle ne doit pas passer
+                           ;; pour la dernière version de MetalEmacs.
+                           "--latest=false"))))
+        (metal-pdf-serveur--ecrire-console
+         tampon (format "\n$ gh %s\n" (mapconcat #'identity (seq-take args 3) " ")))
+        (metal-pdf-serveur--lancer
+         "epdfinfo-publication" tampon gh args
+         (lambda (code)
+           (if (/= code 0)
+               (metal-pdf-serveur--conclure
+                tampon code "" "❌ Publication sur GitHub impossible. Voir %s")
+             (metal-pdf-serveur--pousser-empreinte sha tampon gh)))
+         metal-pdf-serveur-codage-windows)))))
+
+(defun metal-pdf-serveur--pousser-empreinte (sha tampon gh)
+  "Écrit SHA dans metal-pdf-version.el, puis commit et push.  Sortie dans TAMPON."
+  (let* ((depot user-emacs-directory)
+         (fichier (expand-file-name "metal-pdf-version.el" depot))
+         (git (or (executable-find "git") "git"))
+         (git-sync (lambda (&rest args)
+                     (with-current-buffer tampon
+                       (let ((inhibit-read-only t))
+                         (goto-char (point-max))
+                         (insert (propertize (format "\n$ git %s\n" (string-join args " "))
+                                             'metal-console-echo t))
+                         (apply #'call-process git nil t nil "-C" depot args))))))
+    ;; Le dépôt local d'abord à jour : un push refusé pour cause de retard
+    ;; laisserait l'empreinte publiée nulle part.
+    (if (/= 0 (funcall git-sync "pull" "--ff-only"))
+        (metal-pdf-serveur--conclure
+         tampon 1 "" "❌ git pull impossible : empreinte non poussée. Voir %s")
+      (with-temp-buffer
+        (insert-file-contents fichier)
+        (goto-char (point-min))
+        (if (not (re-search-forward
+                  "(defconst metal-pdf-archive-windows-sha256 \"[0-9a-f]*\"" nil t))
+            (error "Constante metal-pdf-archive-windows-sha256 introuvable dans %s" fichier)
+          (replace-match (format "(defconst metal-pdf-archive-windows-sha256 \"%s\"" sha)
+                         t t)
+          (let ((coding-system-for-write 'utf-8-unix))
+            (write-region (point-min) (point-max) fichier nil 'silencieux))))
+      (setq metal-pdf-archive-windows-sha256 sha)
+      ;; Le push passe par les identifiants de GitHub CLI.
+      (call-process gh nil nil nil "auth" "setup-git")
+      (cond
+       ((/= 0 (funcall git-sync "add" "metal-pdf-version.el"))
+        (metal-pdf-serveur--conclure tampon 1 "" "❌ git add impossible. Voir %s"))
+       ((/= 0 (funcall git-sync "commit" "-m"
+                       (format "epdfinfo : archive Windows %s publiée"
+                               metal-pdf-version-attendue)))
+        (metal-pdf-serveur--conclure
+         tampon 1 "" "❌ git commit impossible (empreinte inchangée ?). Voir %s"))
+       (t
+        (metal-pdf-serveur--lancer
+         "epdfinfo-push" tampon git (list "-C" depot "push")
+         (lambda (code)
+           (metal-pdf-serveur--conclure
+            tampon code
+            "✅ Archive publiée et empreinte poussée — faites « git pull » sur vos autres postes"
+            "❌ git push impossible : l'archive est publiée, mais pas l'empreinte. Voir %s"))
+         metal-pdf-serveur-codage-windows))))))
+
 ;;;###autoload
 (defun metal-pdf-serveur-fabriquer-archive ()
   "Fabrique l'archive Windows du serveur epdfinfo.  Réservé au mainteneur.
@@ -1250,8 +1356,12 @@ Prérequis : MSYS2 installé, et epdfinfo compilé par l'Assistant (il se
 trouve alors dans ucrt64/bin).  Lance outils/fabriquer-epdfinfo.sh dans
 bash UCRT64, qui rassemble epdfinfo.exe, pdftotext.exe et leurs DLL,
 vérifie que le serveur démarre sans MSYS2, et produit le zip sur le
-Bureau.  L'empreinte SHA-256 à reporter dans `metal-pdf-version.el' est
-affichée à la fin, et copiée dans le presse-papiers."
+Bureau.
+
+Si GitHub CLI (`gh') est installé et authentifié, enchaîne sans autre
+intervention : publication du zip comme release GitHub, report de son
+empreinte dans `metal-pdf-version.el', commit et push.  Sinon, affiche
+les deux gestes à faire à la main."
   (interactive)
   (unless (eq system-type 'windows-nt)
     (user-error "L'archive se fabrique sous Windows"))
@@ -1276,21 +1386,9 @@ affichée à la fin, et copiée dans le presse-papiers."
          (if (/= code 0)
              (metal-pdf-serveur--conclure
               tampon code "" "❌ Fabrication de l'archive impossible. Voir %s")
-           (let ((zip (expand-file-name (metal-pdf-serveur--archive-nom) bureau)))
-             (let ((ligne (format "(defconst metal-pdf-archive-windows-sha256 \"%s\""
-                                  (metal-pdf-serveur--sha256-fichier zip))))
-               (kill-new ligne)
-               (metal-pdf-serveur--ecrire-console
-                tampon
-                (format (concat "\nÀ faire :\n"
-                                "  1. Publier %s comme release GitHub, balise epdfinfo-%s\n"
-                                "     (%s/releases/new).\n"
-                                "  2. Dans metal-pdf-version.el, reporter (copié dans le presse-papiers) :\n"
-                                "     %s\n")
-                        zip metal-pdf-version-attendue
-                        metal-pdf-serveur-depot-metalemacs ligne))
-               (metal-pdf-serveur--conclure
-                tampon 0 "✅ Archive fabriquée — empreinte copiée dans le presse-papiers" "")))))))))
+           (metal-pdf-serveur--publier-archive
+            (expand-file-name (metal-pdf-serveur--archive-nom) bureau)
+            tampon)))))))
 
 ;;;###autoload
 (cl-defun metal-pdf-serveur-desinstaller ()
