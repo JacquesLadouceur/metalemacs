@@ -163,16 +163,21 @@ les modifications locales étant déjà écartées, on se place directement
 sur la branche distante.  Des commits locaux jamais publiés ne sont
 toutefois pas effacés : la mise à jour est alors refusée."
   (let* ((distante (concat "origin/" (metal-git--branche)))
-         ;; À compter AVANT le fetch, par rapport à l'ancienne version publiée.
-         (compte (metal-git--executer "rev-list" "--count"
-                                      (concat distante "..HEAD"))))
-    (if (and (zerop (car compte)) (not (string= (cdr compte) "0")))
-        (cons 1 (format "Ce dépôt contient %s commit(s) jamais publié(s).  \
-Publiez-les d'abord avec `git push'." (cdr compte)))
-      (let ((resultat (metal-git--executer "fetch" "origin")))
-        (if (zerop (car resultat))
+         (resultat (metal-git--executer "fetch" "origin")))
+    (if (not (zerop (car resultat)))
+        resultat
+      ;; `git cherry' compare le contenu des commits et non leur
+      ;; identifiant : un commit réécrit sur GitHub est reconnu (« - »),
+      ;; un commit jamais publié est signalé (« + »).
+      (let ((inedits (seq-count
+                      (lambda (ligne) (string-prefix-p "+" ligne))
+                      (split-string (cdr (metal-git--executer
+                                          "cherry" distante "HEAD"))
+                                    "\n" t))))
+        (if (zerop inedits)
             (metal-git--executer "reset" "--hard" distante)
-          resultat)))))
+          (cons 1 (format "Ce dépôt contient %d commit(s) jamais publié(s).  \
+Publiez-les d'abord avec `git push'." inedits)))))))
 
 (defun metal-git--executer-pull (buf)
   "Effectue le `git pull' dans BUF (écrase les modifs locales)."
