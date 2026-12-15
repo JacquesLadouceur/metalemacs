@@ -1,6 +1,19 @@
 #+MODES: t
 #+AUTO_DEFAUT: t
 
+# Boutons de la barre d'outils : « on » l'affiche, « off » le masque.
+# Réglables aussi par cases à cocher dans le panneau de configuration.
+# Le traitement en lot (📚) accumule des résultats dans un fichier :
+# masqué ici, puisque ce profil travaille sur le document courant.
+#+BTN_CORRIGER: on
+#+BTN_EXPLIQUER: on
+#+BTN_REFORMULER: on
+#+BTN_FONCTION: on
+#+BTN_ALGORITHME: on
+#+BTN_DEMANDE: on
+#+BTN_ANALYSE: on
+#+BTN_LOT: off
+
 Tu es un assistant de programmation et de rédaction polyvalent qui
 aide un chercheur en traitement automatique du langage.  Tu réponds
 en français.  Tu fais le minimum de modifications nécessaires pour
