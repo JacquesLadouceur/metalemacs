@@ -184,11 +184,16 @@ DATE au format AAAA-MM-JJ ; HEURE « HH:MM » ou nil (journée entière)."
                                      (* 24 3600))))
 
 (defun metal-calendrier--lire-ics (fichier)
-  "Liste des événements (TITRE DTSTART DTEND DESCRIPTION) de FICHIER."
+  "Liste des événements (TITRE DTSTART DTEND DESCRIPTION) de FICHIER.
+Signale une erreur si FICHIER n'est pas un calendrier (page de connexion,
+page d'erreur…) : l'importation précédente est alors conservée."
   (let (evenements)
     (with-temp-buffer
       (let ((coding-system-for-read 'utf-8))
         (insert-file-contents fichier))
+      (goto-char (point-min))
+      (unless (re-search-forward "^BEGIN:VCALENDAR" nil t)
+        (error "Ce n'est pas un calendrier ICS"))
       ;; Déplier les lignes de continuation (RFC 5545)
       (goto-char (point-min))
       (while (re-search-forward "\r?\n[ \t]" nil t) (replace-match ""))
@@ -332,23 +337,49 @@ visité dans le tampon courant) ; sinon, demande un fichier ou une URL."
       (error (message "✗ Erreur lors de l'importation : %s"
                       (error-message-string err))))))
 
-;; Fonction pour synchroniser (ré-importer) le calendrier ICS
-(defun metal-calendrier-synchroniser ()
-  "Ré-importe la dernière source ICS (fichier ou URL) en remplaçant les
-importations précédentes."
-  (interactive)
-  (if (string-empty-p metal-calendrier-derniere-url-ics)
-      (message "Aucune source sauvegardée. Utilise d'abord M-x metal-calendrier-importer-ics")
-    (when (y-or-n-p "Cela va remplacer les événements importés. Continuer ? ")
-      (with-current-buffer (find-file-noselect metal-calendrier-fichier-org)
+;; Fonction pour synchroniser (ré-importer) les calendriers ICS
+(defun metal-calendrier--sources-importees ()
+  "Sources des sections « * Importation » de calendrier.org, sans doublon."
+  (with-current-buffer (find-file-noselect metal-calendrier-fichier-org)
+    (save-excursion
+      (save-restriction
+        (widen)
         (goto-char (point-min))
-        (while (re-search-forward "^\\* Importation [0-9]\\{4\\}" nil t)
-          (beginning-of-line)
-          (org-cut-subtree))
-        (save-buffer))
-      (message "✓ %d événements importés"
-               (metal-calendrier--importer-source metal-calendrier-derniere-url-ics))
-      (metal-calendrier-ouvrir))))
+        (let (sources)
+          (while (re-search-forward "^\\* Importation [0-9]\\{4\\}" nil t)
+            (forward-line 1)
+            (when (looking-at "[ \t]*Source : \\(.+?\\)[ \t]*$")
+              (push (match-string-no-properties 1) sources)))
+          (delete-dups (nreverse sources)))))))
+
+(defun metal-calendrier-synchroniser ()
+  "Ré-importer tous les calendriers ICS déjà importés (fichiers et URL).
+Chaque source est relue séparément et ne remplace que ses propres
+événements.  Si une source est inaccessible, ses anciens événements
+sont conservés et le message final la signale."
+  (interactive)
+  (let ((sources (or (metal-calendrier--sources-importees)
+                     (unless (string-empty-p metal-calendrier-derniere-url-ics)
+                       (list metal-calendrier-derniere-url-ics))))
+        (total 0)
+        (echecs nil))
+    (cond
+     ((null sources)
+      (message "Aucun calendrier importé.  Utilisez d'abord M-x metal-calendrier-importer-ics"))
+     ((y-or-n-p (if (cdr sources)
+                    (format "Mettre à jour les %d calendriers importés ? "
+                            (length sources))
+                  "Mettre à jour le calendrier importé ? "))
+      (dolist (source sources)
+        (condition-case err
+            (cl-incf total (metal-calendrier--importer-source source))
+          (error
+           (push (format "%s (%s)" source (error-message-string err)) echecs))))
+      (metal-calendrier-ouvrir)
+      (if echecs
+          (message "%d événements importés.  Non mis à jour, anciens événements conservés : %s"
+                   total (string-join (nreverse echecs) " ; "))
+        (message "✓ %d événements importés" total))))))
 
 ;; Compatibilité avec l'ancien nom
 (defun metal-calendrier-importer-ics-avec-url (url)
@@ -541,57 +572,119 @@ nom de jour, qui ne porte pas de date."
       (calfw-refresh-calendar-buffer nil)))
   (message "✓ Calendrier rafraîchi"))
 
+;; ------------------------------------------------------------------
+;; Modifier, supprimer : retrouver l'événement visé
+;; ------------------------------------------------------------------
+
+;; Déclarations : org-agenda n'est chargé qu'au besoin.
+(defvar org-agenda-prefix-format)
+(defvar org-deadline-warning-days)
+(declare-function org-agenda-files "org")
+(declare-function org-agenda-get-day-entries "org-agenda")
+(declare-function org-compile-prefix-format "org-agenda")
+(declare-function org-get-heading "org")
+(declare-function org-reveal "org")
+
+(defun metal-calendrier--evenements-du-jour (date)
+  "Événements Org du jour DATE (MOIS JOUR ANNÉE), par ordre d'heure.
+Liste de (LIBELLÉ . MARQUEUR), où LIBELLÉ est « HEURE  TITRE »."
+  (require 'org-agenda)
+  (let ((org-deadline-warning-days 0)
+        (org-agenda-prefix-format " ")
+        (n 0)
+        choix)
+    (org-compile-prefix-format nil)
+    (dolist (fichier (org-agenda-files))
+      (dolist (item (org-agenda-get-day-entries
+                     fichier date :deadline :scheduled :timestamp))
+        (let ((marqueur (or (get-text-property 0 'org-hd-marker item)
+                            (get-text-property 0 'org-marker item)))
+              (heure (get-text-property 0 'time item)))
+          (when (and (markerp marqueur) (marker-buffer marqueur))
+            (with-current-buffer (marker-buffer marqueur)
+              (save-excursion
+                (save-restriction
+                  (widen)
+                  (goto-char marqueur)
+                  (org-back-to-heading t)
+                  (let ((position (point-marker)))
+                    (unless (cl-find position choix :key #'cdr :test #'equal)
+                      (let ((titre (concat
+                                    (if (and (stringp heure)
+                                             (not (string-blank-p heure)))
+                                        (concat (string-pad
+                                                 (replace-regexp-in-string
+                                                  "\\`[ 0]?\\([0-9]\\):" "0\\1:"
+                                                  (string-trim heure "" "[. ]+"))
+                                                 13))
+                                      "")
+                                    ;; Sans propriétés : un titre replié
+                                    ;; serait invisible dans la liste.
+                                    (substring-no-properties
+                                     (org-get-heading t t t t)))))
+                        ;; Même heure et même titre : les garder distincts.
+                        (when (assoc titre choix)
+                          (setq n (1+ n)
+                                titre (format "%s  (%d)" titre (1+ n))))
+                        (push (cons titre position) choix)))))))))))
+    (sort choix (lambda (a b) (string< (car a) (car b))))))
+
+(defun metal-calendrier--evenement-vise ()
+  "Marqueur de l'événement visé, ou nil s'il n'y en a aucun.
+C'est l'événement sous le curseur.  Sinon, celui du jour sélectionné ;
+quand ce jour en compte plusieurs, on demande lequel."
+  (let ((marqueur (or (get-text-property (point) 'org-hd-marker)
+                      (get-text-property (point) 'org-marker))))
+    (if (and (markerp marqueur) (marker-buffer marqueur))
+        marqueur
+      (let* ((date (calfw-cursor-to-nearest-date))
+             (choix (and date (metal-calendrier--evenements-du-jour date))))
+        (cond
+         ((null choix) nil)
+         ((null (cdr choix)) (cdar choix))
+         (t (cdr (assoc (completing-read "Quel événement ? "
+                                         (mapcar #'car choix) nil t)
+                        choix))))))))
+
 ;; Fonction pour modifier un événement
 (defun metal-calendrier-modifier-evenement ()
-  "Ouvre l'événement sous le curseur pour le modifier"
+  "Ouvrir l'événement visé pour le modifier.
+Voir `metal-calendrier--evenement-vise'."
   (interactive)
-  (let ((date (calfw-cursor-to-nearest-date)))
-    (when date
-      (find-file metal-calendrier-fichier-org)
-      (goto-char (point-min))
-      (let ((date-str (format "%04d-%02d-%02d"
-                              (calendar-extract-year date)
-                              (calendar-extract-month date)
-                              (calendar-extract-day date))))
-        (if (re-search-forward (concat "<" date-str) nil t)
-            (progn
-              (org-back-to-heading)
-              (org-show-subtree)
-              (message "Modifie l'événement, puis sauvegarde (C-x C-s)"))
-          (message "Aucun événement trouvé à cette date"))))))
+  (let ((marqueur (metal-calendrier--evenement-vise)))
+    (if (null marqueur)
+        (message "Aucun événement trouvé à cette date")
+      (switch-to-buffer (marker-buffer marqueur))
+      (widen)
+      (goto-char marqueur)
+      (org-back-to-heading t)
+      (org-reveal)
+      (org-show-subtree)
+      (message "Modifiez l'événement, puis enregistrez (C-x C-s)"))))
 
 ;; Fonction pour supprimer un événement
 (defun metal-calendrier-supprimer-evenement ()
-  "Supprime l'événement sous le curseur"
+  "Supprimer l'événement visé, après confirmation.
+Voir `metal-calendrier--evenement-vise'."
   (interactive)
-  (let ((date (calfw-cursor-to-nearest-date)))
-    (when date
-      (find-file metal-calendrier-fichier-org)
-      (goto-char (point-min))
-      (let ((date-str (format "%04d-%02d-%02d"
-                              (calendar-extract-year date)
-                              (calendar-extract-month date)
-                              (calendar-extract-day date))))
-        (if (re-search-forward (concat "<" date-str) nil t)
-            (progn
-              ;; Aller au début de la ligne avec le timestamp
-              (beginning-of-line)
-              ;; Chercher l'en-tête de cet événement (peut être * ou **)
-              (if (re-search-backward "^\\*+ " nil t)
-                  (let* ((heading-pos (point))
-                         (level (org-current-level))
-                         (heading-text (org-get-heading t t t t)))
-                    (org-show-subtree)
-                    (when (y-or-n-p (format "Supprimer '%s' ?" heading-text))
-                      ;; Supprimer seulement ce sous-arbre
-                      (org-cut-subtree)
-                      (save-buffer)
-                      (message "Événement supprimé")
-                      (when (get-buffer "*Calendrier*")
-                        (switch-to-buffer "*Calendrier*")
-                        (calfw-refresh-calendar-buffer nil))))
-                (message "En-tête non trouvé")))
-          (message "Aucun événement trouvé à cette date"))))))
+  (let ((marqueur (metal-calendrier--evenement-vise)))
+    (if (null marqueur)
+        (message "Aucun événement trouvé à cette date")
+      (when (with-current-buffer (marker-buffer marqueur)
+              (save-excursion
+                (save-restriction
+                  (widen)
+                  (goto-char marqueur)
+                  (org-back-to-heading t)
+                  (when (y-or-n-p (format "Supprimer « %s » ? "
+                                          (org-get-heading t t t t)))
+                    (org-cut-subtree)
+                    (save-buffer)
+                    t))))
+        (when (get-buffer "*Calendrier*")
+          (with-current-buffer "*Calendrier*"
+            (calfw-refresh-calendar-buffer nil)))
+        (message "Événement supprimé")))))
 
 ;; Fonction pour quitter et tuer le buffer calendrier
 (defun metal-calendrier-quitter ()

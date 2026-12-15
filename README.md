@@ -2,6 +2,14 @@
 
 **MetalEmacs** est une distribution Emacs personnalisée et multiplateforme, conçue à l'origine pour les étudiants de mes cours en traitement automatique du langage (TAL) à l'Université Laval. *Metal* est l'acronyme de **M**on **E**nvironnement pour le **T**raitement **A**utomatique du **L**angage.
 
+## Manuel de référence
+
+### [Télécharger le manuel (PDF)](https://github.com/JacquesLadouceur/metalemacs/raw/main/MetalEmacs-Guide.pdf)
+
+Le manuel explique l'installation, les notions de base d'Emacs et chaque partie de MetalEmacs : Python, Prolog, Org-mode, Quarto, présentations, calendrier, agents IA, notes et signets. On peut aussi le [lire en ligne](https://github.com/JacquesLadouceur/metalemacs/blob/main/MetalEmacs-Guide.pdf) sur GitHub.
+
+## Installer ou désinstaller
+
 | Système          | Installation                                   | Désinstallation                                          |
 |------------------|------------------------------------------------|----------------------------------------------------------|
 | macOS            | [Installer](#macos)                            | [Désinstaller](#désinstaller-sous-macos-ou-linux)        |

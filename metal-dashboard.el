@@ -963,7 +963,7 @@ Elle est plus stable entre macOS et Windows pour ce dashboard."
       "Ouvrir le guide METAL (PDF)"
       (lambda ()
         (interactive)
-        (find-file (expand-file-name "Metal.pdf" user-emacs-directory))))
+        (find-file (expand-file-name "METAL.pdf" user-emacs-directory))))
      "  "
      (metal-dashboard--make-action-button
       (concat icon-calendar " " (propertize "Calendrier" 'face text-face))
@@ -1452,7 +1452,7 @@ n'est jamais posée si le dossier contient déjà un .qmd."
           (metal-dashboard--pilule
            "#D9534F" "METAL" "Ouvrir le guide METAL (PDF)"
            (lambda ()
-             (find-file (expand-file-name "Metal.pdf" user-emacs-directory))))
+             (find-file (expand-file-name "METAL.pdf" user-emacs-directory))))
           (metal-dashboard--pilule
            "#E0701E" "Calendrier" "Ouvrir le calendrier"
            (lambda ()

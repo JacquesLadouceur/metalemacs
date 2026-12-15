@@ -815,9 +815,11 @@ et un message d'erreur est affiché plutôt que de geler Emacs."
 ;;; --- Mode agentique (profil #+EXECUTION: agentique) -----------------
 
 (defcustom metal-agent-timeout-agentique 3600
-  "Délai maximal (secondes) d'une exécution agentique.
+  "Délai (secondes) au bout duquel une exécution agentique est remise en question.
 Une tâche sur un dossier entier (correction de plusieurs équipes)
-dure bien plus longtemps qu'une révision de tampon."
+dure bien plus longtemps qu'une révision de tampon.  Le délai atteint,
+MetalEmacs propose de continuer pour la même durée ou d'arrêter ;
+l'agent poursuit son travail tant qu'aucune réponse n'est donnée."
   :type 'integer
   :group 'metal-agent)
 
@@ -846,6 +848,76 @@ Lié dynamiquement par le mode agentique.")
 (defvar metal-agent--args-force nil
   "Arguments CLI imposés à `metal-agent--run-codex', ou nil.
 Lié dynamiquement par le mode agentique.")
+
+;; --- Délai atteint : continuer ou arrêter ? ---
+
+(defconst metal-agent--delai-tampon "*Agent — délai atteint*"
+  "Nom du tampon qui propose de prolonger ou d'arrêter l'agent.")
+
+(defvar metal-agent--delai-en-attente nil
+  "Non-nil tant que la question du délai attend une réponse.")
+
+(defun metal-agent--delai-texte (secs)
+  "Formater le délai SECS en heures ou en minutes."
+  (cond ((= secs 3600) "1 heure")
+        ((and (> secs 0) (zerop (% secs 3600))) (format "%d heures" (/ secs 3600)))
+        ((>= secs 60) (format "%d minutes" (round secs 60)))
+        (t (format "%d secondes" secs))))
+
+(defun metal-agent--delai-fermer ()
+  "Retirer la question du délai, si elle est affichée."
+  (setq metal-agent--delai-en-attente nil)
+  (when-let* ((buf (get-buffer metal-agent--delai-tampon)))
+    (dolist (w (get-buffer-window-list buf nil t))
+      (ignore-errors (delete-window w)))
+    (kill-buffer buf)))
+
+(defun metal-agent--delai-demander (label ecoule delai continuer arreter)
+  "Proposer de prolonger LABEL de DELAI secondes, ou de l'arrêter.
+ECOULE est la durée écoulée en secondes.  CONTINUER et ARRETER sont des
+fonctions sans argument.  Question posée par des boutons et non dans le
+minibuffer : rien n'est bloqué, et l'agent travaille pendant l'attente."
+  (metal-agent--delai-fermer)
+  (let ((buf (get-buffer-create metal-agent--delai-tampon))
+        (carte (make-sparse-keymap))
+        (oui (lambda (&rest _) (interactive)
+               (metal-agent--delai-fermer) (funcall continuer)))
+        (non (lambda (&rest _) (interactive)
+               (metal-agent--delai-fermer) (funcall arreter))))
+    (with-current-buffer buf
+      (setq-local cursor-type nil)
+      (insert (format "%s travaille depuis %s.  Voulez-vous continuer ?\n\n  "
+                      label (metal-agent--format-duree ecoule)))
+      (insert-text-button (format "[ Continuer %s de plus ]"
+                                  (metal-agent--delai-texte delai))
+                          'action oui 'follow-link t
+                          'help-echo "Laisser l'agent poursuivre (touche c)")
+      (insert "     ")
+      (insert-text-button "[ Arrêter ]"
+                          'action non 'follow-link t
+                          'help-echo "Arrêter l'agent (touche a)")
+      (insert "\n\nL'agent poursuit son travail en attendant votre réponse.  "
+              "Les fichiers déjà écrits sont conservés si vous arrêtez.")
+      (set-keymap-parent carte button-buffer-map)
+      (define-key carte "c" oui)
+      (define-key carte "a" non)
+      (use-local-map carte)
+      ;; Onglet fermé sans répondre : continuer, et reposer la question
+      ;; au prochain délai.
+      (add-hook 'kill-buffer-hook
+                (lambda ()
+                  (when metal-agent--delai-en-attente
+                    (setq metal-agent--delai-en-attente nil)
+                    (funcall continuer)))
+                nil t)
+      (setq buffer-read-only t)
+      (goto-char (point-min))
+      (forward-button 1))
+    (setq metal-agent--delai-en-attente t)
+    (display-buffer buf '((display-buffer-in-side-window)
+                          (side . bottom) (slot . 1)
+                          (window-height . fit-window-to-buffer)))
+    (ding)))
 
 (defvar metal-agent--progress-debut)
 (defvar metal-agent--progress-texte)
@@ -1126,6 +1198,8 @@ Robustesse :
          (proc nil)
          (timer nil)
          (agentique (and metal-agent--dossier-travail t))
+         (depart (float-time))
+         (expirer nil)
          ;; Suivi en direct, si la CLI émet un flux JSON.
          (flux (and agentique
                     (member "stream-json" metal-agent--args-force)
@@ -1179,6 +1253,7 @@ Robustesse :
            (lambda (process _event)
              (when (memq (process-status process) '(exit signal))
                (when (timerp timer) (cancel-timer timer))
+               (when agentique (metal-agent--delai-fermer))
                ;; Dernière ligne éventuellement sans saut de ligne final.
                (when flux (metal-agent--flux-filtre flux "\n"))
                (setq metal-agent--process-courant nil)
@@ -1246,10 +1321,9 @@ Robustesse :
     ;; Afficher le bouton d'interruption maintenant qu'un traitement démarre.
     (metal-agent--rafraichir-toolbar)
     ;; TIMEOUT : filet de sécurité. Si le process n'a pas rendu la main
-    ;; après `metal-agent-timeout' secondes, on le tue proprement.
-    (setq timer
-          (run-at-time
-           delai nil
+    ;; après `metal-agent-timeout' secondes, on le tue proprement.  En
+    ;; mode agentique, on demande d'abord s'il faut continuer.
+    (let ((arreter
            (lambda ()
              (when (process-live-p proc)
                (metal-agent--progress-stop)
@@ -1257,16 +1331,34 @@ Robustesse :
                ;; traitera donc pas la sortie tronquée comme une réponse.
                (setq metal-agent--interruption-volontaire t
                      metal-agent--process-courant nil)
-               (when (buffer-live-p buf)
-                 (with-current-buffer buf
-                   (let ((inhibit-read-only t))
-                     (goto-char (point-max))
-                     (insert (format "\n[délai dépassé : tué après %d s]\n"
-                                     delai)))))
-               (ignore-errors (kill-process proc))
-               (funcall nettoyer)
-               (message "⏱ Requête %s interrompue après %d s (délai dépassé). Réessayez ou réduisez la taille du contenu."
-                        label delai)))))
+               (let ((ecoule (round (- (float-time) depart))))
+                 (when (buffer-live-p buf)
+                   (with-current-buffer buf
+                     (let ((inhibit-read-only t))
+                       (goto-char (point-max))
+                       (insert (format "\n[délai dépassé : arrêté après %s]\n"
+                                       (metal-agent--format-duree ecoule))))))
+                 (ignore-errors (kill-process proc))
+                 (funcall nettoyer)
+                 (if agentique
+                     (message "Agent %s arrêté après %s.  Les fichiers déjà écrits sont conservés."
+                              label (metal-agent--format-duree ecoule))
+                   (message "⏱ Requête %s interrompue après %d s (délai dépassé). Réessayez ou réduisez la taille du contenu."
+                            label ecoule)))))))
+      (setq expirer
+            (lambda ()
+              (when (process-live-p proc)
+                (if (not agentique)
+                    (funcall arreter)
+                  (metal-agent--delai-demander
+                   label (round (- (float-time) depart)) delai
+                   (lambda ()
+                     (when (process-live-p proc)
+                       (setq timer (run-at-time delai nil expirer))
+                       (message "Agent %s : %s de plus."
+                                label (metal-agent--delai-texte delai))))
+                   arreter)))))
+      (setq timer (run-at-time delai nil expirer)))
     ;; STDIN : pour les providers `:prompt-via-stdin' (Claude, Codex), le
     ;; prompt n'a pas été mis en argument ; on l'envoie sur stdin ici,
     ;; puis on ferme.  Pour les autres (agy…), on ferme simplement stdin
@@ -1775,8 +1867,13 @@ jusqu'à `metal-agent--progress-stop'."
                           "%s %s — %s (merci de patienter, cela peut prendre quelques minutes)")
                         (metal-agent--picto "👤")
                         metal-agent--progress-texte
-                        (if secs (concat (metal-agent--format-duree secs)
-                                         " écoulées") "")))))))
+                        (concat
+                         (if secs (concat (metal-agent--format-duree secs)
+                                          " écoulées")
+                           "")
+                         (if metal-agent--delai-en-attente
+                             " — délai atteint : continuer ou arrêter ?"
+                           ""))))))))
     (funcall afficher)
     (setq metal-agent--progress-timer
           (run-at-time 0.5 0.5 afficher))))
@@ -2385,7 +2482,10 @@ n'est exigé, puisque le résultat est écrit sur le disque par l'agent."
 Tu travailles directement dans ce dossier : lis, crée et modifie les
 fichiers nécessaires, sans sortir du dossier.  Annonce chaque étape
 importante, au moment où tu la commences, par une seule phrase courte
-en français (ex. « Équipe 02 : évaluation (2/4) »).  Termine par un bref
+en français (ex. « Équipe 02 : évaluation (2/4) »).  Si la tâche porte
+sur plusieurs éléments, traite-les l'un après l'autre et enregistre le
+résultat de chacun dès qu'il est prêt, sans attendre la fin : un arrêt
+ne doit pas faire perdre le travail accompli.  Termine par un bref
 compte rendu en français, en texte brut (pas de tableau Markdown) :
 fichiers écrits ou modifiés, problèmes rencontrés ou signalés.\n")))
 
