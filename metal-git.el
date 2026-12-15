@@ -156,6 +156,24 @@ GitHub inaccessible, ou divergence d'historique."))
       (metal-git--ecrire
        buf "💡 Redémarrer Emacs pour activer les changements.")))))
 
+(defun metal-git--recuperer ()
+  "Aligner le dépôt local sur la version publiée.  Retourne (CODE . SORTIE).
+`git pull --ff-only' échouerait si l'historique publié a été réécrit ;
+les modifications locales étant déjà écartées, on se place directement
+sur la branche distante.  Des commits locaux jamais publiés ne sont
+toutefois pas effacés : la mise à jour est alors refusée."
+  (let* ((distante (concat "origin/" (metal-git--branche)))
+         ;; À compter AVANT le fetch, par rapport à l'ancienne version publiée.
+         (compte (metal-git--executer "rev-list" "--count"
+                                      (concat distante "..HEAD"))))
+    (if (and (zerop (car compte)) (not (string= (cdr compte) "0")))
+        (cons 1 (format "Ce dépôt contient %s commit(s) jamais publié(s).  \
+Publiez-les d'abord avec `git push'." (cdr compte)))
+      (let ((resultat (metal-git--executer "fetch" "origin")))
+        (if (zerop (car resultat))
+            (metal-git--executer "reset" "--hard" distante)
+          resultat)))))
+
 (defun metal-git--executer-pull (buf)
   "Effectue le `git pull' dans BUF (écrase les modifs locales)."
   (let ((commit-avant (metal-git--commit)))
@@ -172,7 +190,7 @@ GitHub inaccessible, ou divergence d'historique."))
     (metal-git--ecrire buf "Récupération depuis GitHub…")
     (redisplay)
     (pcase-let ((`(,code . ,sortie)
-                 (metal-git--executer "pull" "--ff-only")))
+                 (metal-git--recuperer)))
       (if (not (zerop code))
           (metal-git--echec buf sortie)
         (metal-git--succes buf commit-avant)))))
