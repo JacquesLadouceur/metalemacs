@@ -822,7 +822,7 @@ dure bien plus longtemps qu'une révision de tampon."
   :group 'metal-agent)
 
 (defcustom metal-agent-args-agentiques
-  '(("claude" "-p" "--output-format" "text"
+  '(("claude" "-p" "--output-format" "stream-json" "--verbose"
      "--permission-mode" "acceptEdits"
      "--allowedTools" "Bash(unzip:*),Bash(tar:*),Bash(mkdir:*),Bash(ls:*)")
     ("codex" "exec" "--sandbox" "workspace-write" "--skip-git-repo-check"))
@@ -832,7 +832,9 @@ marqueurs), ils autorisent l'agent à écrire dans son dossier de
 travail.  Claude : modifications de fichiers acceptées et quelques
 commandes permises (décompression ; « tar » est livré avec macOS et
 Windows 10+, « unzip » avec macOS et Git Bash).  Codex : bac à sable
-en écriture limité au dossier.  Un agent absent de cette liste
+en écriture limité au dossier.  Avec « stream-json » (Claude), chaque
+étape est annoncée pendant l'exécution, voir `metal-agent--flux-filtre' ;
+avec « text », rien ne s'affiche avant la fin.  Un agent absent de cette liste
 (Antigravity…) ne peut pas exécuter de profil agentique."
   :type '(alist :key-type string :value-type (repeat string))
   :group 'metal-agent)
@@ -844,6 +846,174 @@ Lié dynamiquement par le mode agentique.")
 (defvar metal-agent--args-force nil
   "Arguments CLI imposés à `metal-agent--run-codex', ou nil.
 Lié dynamiquement par le mode agentique.")
+
+(defvar metal-agent--progress-debut)
+(defvar metal-agent--progress-texte)
+(defvar metal-agent--progress-bref)
+(declare-function ucs-normalize-NFC-string "ucs-normalize" (str))
+
+;; --- Suivi en direct (flux JSON de Claude Code, un objet par ligne) ---
+
+(defconst metal-agent--flux-outils
+  '(("Read" . "Lecture") ("Write" . "Écriture") ("Edit" . "Modification")
+    ("MultiEdit" . "Modification") ("NotebookEdit" . "Modification")
+    ("Bash" . "Commande") ("PowerShell" . "Commande")
+    ("Glob" . "Recherche") ("Grep" . "Recherche")
+    ("Task" . "Sous-tâche") ("Agent" . "Sous-tâche"))
+  "Libellés français des outils de Claude Code ; les autres sont omis.")
+
+(defun metal-agent--flux-nfc (texte)
+  "TEXTE avec accents composés : macOS les décompose dans les noms de fichiers."
+  (require 'ucs-normalize)
+  (ucs-normalize-NFC-string texte))
+
+(defun metal-agent--flux-elements (dossier)
+  "Noms des sous-dossiers et archives .zip visibles à la racine de DOSSIER."
+  (let (noms)
+    (dolist (f (ignore-errors (directory-files dossier t "\\`[^.]")))
+      (cond ((file-directory-p f)
+             (push (file-name-nondirectory f) noms))
+            ((string-equal-ignore-case (or (file-name-extension f) "") "zip")
+             (push (file-name-base f) noms))))
+    (delete-dups (mapcar #'metal-agent--flux-nfc noms))))
+
+(defun metal-agent--flux-creer (dossier tampon)
+  "État du suivi d'une exécution dans DOSSIER, journalisée dans TAMPON."
+  (list :dossier (file-name-as-directory (expand-file-name dossier))
+        :tampon tampon
+        :elements (metal-agent--flux-elements dossier)
+        :lus nil :morceaux nil :resultat nil :dernier-texte nil))
+
+(defun metal-agent--flux-inserer (flux texte)
+  "Ajouter TEXTE au journal de FLUX ; suivre la fin si elle est affichée."
+  (let ((tampon (plist-get flux :tampon)))
+    (when (buffer-live-p tampon)
+      (with-current-buffer tampon
+        (let* ((inhibit-read-only t)
+               (fin (point-max))
+               (fenetres (cl-remove-if-not
+                          (lambda (w) (= (window-point w) fin))
+                          (get-buffer-window-list tampon nil t)))
+               (suivre (= (point) fin)))
+          (save-excursion
+            (goto-char fin)
+            (insert texte))
+          (when suivre (goto-char (point-max)))
+          (dolist (w fenetres)
+            (set-window-point w (point-max))))))))
+
+(defun metal-agent--flux-noter-lu (flux texte)
+  "Marquer comme lus les éléments de FLUX dont le nom figure dans TEXTE."
+  (let ((texte (metal-agent--flux-nfc texte))
+        (case-fold-search nil))
+    (dolist (nom (plist-get flux :elements))
+      (when (and (not (member nom (plist-get flux :lus)))
+                 (string-match-p
+                  (concat "\\(?:\\`\\|[^[:alnum:]_-]\\)" (regexp-quote nom)
+                          "\\(?:\\'\\|[^[:alnum:]_-]\\)")
+                  texte))
+        (plist-put flux :lus (cons nom (plist-get flux :lus)))))))
+
+(defun metal-agent--flux-etape (flux etape)
+  "Afficher ETAPE dans l'indicateur de progression, avec le décompte de FLUX."
+  (let ((total (length (plist-get flux :elements))))
+    (setq metal-agent--progress-texte
+          (concat (if (> total 0)
+                      (format "%d/%d dossiers lus — "
+                              (length (plist-get flux :lus)) total)
+                    "")
+                  (truncate-string-to-width
+                   (replace-regexp-in-string "[ \t\n]+" " " etape)
+                   60 nil nil "…"))
+          metal-agent--progress-bref t)))
+
+(defun metal-agent--flux-outil (flux nom entree)
+  "Journaliser l'appel de l'outil NOM avec ENTREE (alist) dans FLUX."
+  (when-let* ((libelle (cdr (assoc nom metal-agent--flux-outils))))
+    (let* ((chemin (or (alist-get 'file_path entree)
+                       (alist-get 'notebook_path entree)))
+           (commande (alist-get 'command entree))
+           (absolu (and (stringp chemin)
+                        (expand-file-name chemin (plist-get flux :dossier))))
+           (objet (cond
+                   ((null absolu)
+                    (or (alist-get 'description entree) commande
+                        (alist-get 'pattern entree) ""))
+                   ((file-in-directory-p absolu (plist-get flux :dossier))
+                    (file-relative-name absolu (plist-get flux :dossier)))
+                   (t (abbreviate-file-name absolu))))
+           (etape (format "%s : %s" libelle
+                          (truncate-string-to-width
+                           (replace-regexp-in-string "[ \t\n]+" " "
+                                                     (format "%s" objet))
+                           100 nil nil "…"))))
+      ;; Décompresser ou lister n'est pas lire : ne compter que le reste.
+      (cond ((and absolu (equal nom "Read"))
+             (metal-agent--flux-noter-lu flux objet))
+            ((and (stringp commande)
+                  (not (string-match-p
+                        "\\_<\\(?:unzip\\|tar\\|mkdir\\|ls\\|find\\|Expand-Archive\\)\\_>"
+                        commande)))
+             (metal-agent--flux-noter-lu flux commande)))
+      (metal-agent--flux-inserer
+       flux (format "[%s] %s\n"
+                    (metal-agent--format-duree
+                     (round (- (float-time)
+                               (or metal-agent--progress-debut (float-time)))))
+                    etape))
+      (metal-agent--flux-etape flux etape))))
+
+(defun metal-agent--flux-ligne (flux ligne)
+  "Traiter une LIGNE complète de la sortie de l'agent dans FLUX."
+  (let ((ligne (string-trim ligne)))
+    (cond
+     ((string-empty-p ligne))
+     ;; Hors JSON : avertissement ou erreur de la CLI, à conserver.
+     ((not (string-prefix-p "{" ligne))
+      (metal-agent--flux-inserer flux (concat ligne "\n")))
+     ;; Les autres événements (contenu des fichiers lus…) sont volumineux :
+     ;; ne pas les analyser.
+     ((or (string-search "\"type\":\"assistant\"" ligne)
+          (string-search "\"type\":\"result\"" ligne))
+      (let ((evt (ignore-errors
+                   (json-parse-string ligne :object-type 'alist
+                                      :array-type 'list
+                                      :null-object nil :false-object nil))))
+        (pcase (alist-get 'type evt)
+          ("assistant"
+           (dolist (bloc (alist-get 'content (alist-get 'message evt)))
+             (pcase (alist-get 'type bloc)
+               ("text"
+                (let ((texte (string-trim (or (alist-get 'text bloc) ""))))
+                  (unless (string-empty-p texte)
+                    (plist-put flux :dernier-texte texte)
+                    (metal-agent--flux-inserer flux (format "\n%s\n\n" texte))
+                    (metal-agent--flux-etape flux texte))))
+               ("tool_use"
+                (metal-agent--flux-outil flux (alist-get 'name bloc)
+                                         (alist-get 'input bloc))))))
+          ("result"
+           (let ((res (alist-get 'result evt)))
+             (when (and (stringp res) (not (string-empty-p (string-trim res))))
+               (plist-put flux :resultat res)
+               ;; Déjà au journal quand c'est le dernier message de l'agent.
+               (unless (equal (string-trim res) (plist-get flux :dernier-texte))
+                 (metal-agent--flux-inserer flux (format "\n%s\n" res))))))))))))
+
+(defun metal-agent--flux-filtre (flux morceau)
+  "Découper MORCEAU en lignes et les traiter dans FLUX.
+Une erreur de suivi ne doit jamais faire échouer l'exécution."
+  (let ((lignes (split-string morceau "\n")))
+    (while (cdr lignes)
+      (let ((ligne (apply #'concat (nreverse (cons (pop lignes)
+                                                   (plist-get flux :morceaux))))))
+        (plist-put flux :morceaux nil)
+        (condition-case err
+            (metal-agent--flux-ligne flux ligne)
+          (error (message "metal-agent : suivi impossible (%s)"
+                          (error-message-string err))))))
+    (unless (string-empty-p (car lignes))
+      (plist-put flux :morceaux (cons (car lignes) (plist-get flux :morceaux))))))
 
 (defvar metal-agent--process-courant nil
   "Processus agent en cours, ou nil. Permet l'interruption manuelle.")
@@ -949,10 +1119,17 @@ Robustesse :
                                 (metal-agent--source-directory)))
          (buf (metal-agent--codex-buffer))
          (label (metal-agent--current-label))
+         ;; Figé au lancement : l'agent courant peut changer entre-temps.
+         (fournisseur metal-agent-provider)
          (fichier-sortie (when veut-fichier
                            (make-temp-file "metal-agent-reponse-" nil ".txt")))
          (proc nil)
          (timer nil)
+         (agentique (and metal-agent--dossier-travail t))
+         ;; Suivi en direct, si la CLI émet un flux JSON.
+         (flux (and agentique
+                    (member "stream-json" metal-agent--args-force)
+                    (metal-agent--flux-creer metal-agent--dossier-travail buf)))
          ;; Délai figé à l'appel : le traitement en lot le lie localement.
          (delai metal-agent-timeout)
          ;; Nettoyage commun (fichier de réponse + dossier isolé), appelé
@@ -971,6 +1148,7 @@ Robustesse :
 " label title))))
     (metal-agent--progress-start
      (or texte-progression (format "Exécution : %s" title)))
+    (when flux (display-buffer buf))
     (setq proc
           (make-process
            :name (format "metal-agent-%s" (symbol-name metal-agent-provider))
@@ -985,7 +1163,9 @@ Robustesse :
            ;; bavarde peut saturer le pipe OS et bloquer Emacs en attente.
            :filter
            (lambda (process chunk)
-             (when (buffer-live-p (process-buffer process))
+             (cond
+              (flux (metal-agent--flux-filtre flux chunk))
+              ((buffer-live-p (process-buffer process))
                (with-current-buffer (process-buffer process)
                  (let ((inhibit-read-only t)
                        (moving (= (point) (process-mark process))))
@@ -994,11 +1174,13 @@ Robustesse :
                      (insert chunk)
                      (set-marker (process-mark process) (point)))
                    (when moving
-                     (goto-char (process-mark process)))))))
+                     (goto-char (process-mark process))))))))
            :sentinel
            (lambda (process _event)
              (when (memq (process-status process) '(exit signal))
                (when (timerp timer) (cancel-timer timer))
+               ;; Dernière ligne éventuellement sans saut de ligne final.
+               (when flux (metal-agent--flux-filtre flux "\n"))
                (setq metal-agent--process-courant nil)
                ;; Le process est terminé : rafraîchir pour masquer le bouton
                ;; d'interruption (affiché uniquement pendant un traitement).
@@ -1017,16 +1199,19 @@ Robustesse :
                         ;; Réponse : depuis le fichier si le provider l'écrit,
                         ;; sinon depuis la sortie brute (cas Claude --print).
                         (raw
-                         (if (and fichier-sortie
-                                  (file-readable-p fichier-sortie)
-                                  (> (file-attribute-size
-                                      (file-attributes fichier-sortie)) 0))
-                             (with-temp-buffer
-                               (insert-file-contents fichier-sortie)
-                               (buffer-string))
+                         (cond
+                          ((and flux (plist-get flux :resultat)))
+                          ((and fichier-sortie
+                                (file-readable-p fichier-sortie)
+                                (> (file-attribute-size
+                                    (file-attributes fichier-sortie)) 0))
+                           (with-temp-buffer
+                             (insert-file-contents fichier-sortie)
+                             (buffer-string)))
+                          (t
                            (with-current-buffer (process-buffer process)
                              (buffer-substring-no-properties
-                              (point-min) (point-max))))))
+                              (point-min) (point-max)))))))
                    ;; Mémoriser la durée pour que le handler puisse l'afficher
                    ;; dans le message de statut (y compris « aucune correction »).
                    (setq metal-agent--derniere-duree duree)
@@ -1048,6 +1233,10 @@ Robustesse :
                               (metal-agent--format-duree duree)
                               code))
                    (funcall nettoyer)
+                   ;; Un compte rendu agentique réussi peut être bref et
+                   ;; parler de « login » : ce n'est pas un refus.
+                   (metal-agent--auth-noter-resultat
+                    fournisseur code (if (and agentique (= code 0)) "" raw))
                    (when callback
                      (funcall callback code raw)))))))))
     ;; Mémoriser le process pour permettre l'interruption manuelle.
@@ -1404,7 +1593,7 @@ hunks souhaités depuis APRÈS) est appliqué dans le buffer cible."
     (message nil)
     (display-buffer (metal-agent--codex-buffer))
     (cond
-     ((metal-agent--erreur-auth-p raw)
+     ((metal-agent--echec-auth-p code raw)
       (metal-agent--signaler-non-authentifie))
      (t
       (let ((buf-name (metal-agent--current-buffer-name))
@@ -1422,7 +1611,7 @@ hunks souhaités depuis APRÈS) est appliqué dans le buffer cible."
           ;; « réponse vide » ou « format non respecté » et envoie
           ;; l'utilisateur relancer indéfiniment une requête qui ne peut
           ;; pas aboutir.
-          (if (metal-agent--erreur-auth-p raw)
+          (if (metal-agent--echec-auth-p code raw)
               (progn
                 (message nil)
                 (display-buffer (metal-agent--codex-buffer))
@@ -1518,6 +1707,10 @@ requête : `metal-agent--last-target', `-buffer', `-beg', `-end'."
 (defvar metal-agent--progress-texte "Exécution de la requête"
   "Texte de base affiché par l'indicateur de progression (sans les points).")
 
+(defvar metal-agent--progress-bref nil
+  "Non-nil si le libellé décrit l'étape en cours.
+L'invitation à patienter est alors omise.")
+
 (defvar metal-agent--progress-tick 0
   "Compteur d'animation de l'indicateur de progression.")
 
@@ -1568,6 +1761,7 @@ jusqu'à `metal-agent--progress-stop'."
   (metal-agent--progress-stop)
   (setq metal-agent--progress-texte (or texte "Correction en cours")
         metal-agent--progress-tick 0
+        metal-agent--progress-bref nil
         metal-agent--progress-debut (float-time))
   (let ((afficher
          (lambda ()
@@ -1576,7 +1770,9 @@ jusqu'à `metal-agent--progress-stop'."
                                    metal-agent--progress-debut)))))
              (setq metal-agent--progress-tick (1+ metal-agent--progress-tick))
              (let ((message-log-max nil))
-               (message "%s %s — %s (merci de patienter, cela peut prendre quelques minutes)"
+               (message (if metal-agent--progress-bref
+                            "%s %s — %s"
+                          "%s %s — %s (merci de patienter, cela peut prendre quelques minutes)")
                         (metal-agent--picto "👤")
                         metal-agent--progress-texte
                         (if secs (concat (metal-agent--format-duree secs)
@@ -2187,7 +2383,9 @@ n'est exigé, puisque le résultat est écrit sur le disque par l'agent."
      (format "\nDemande :\n%s\n" demande)
      "
 Tu travailles directement dans ce dossier : lis, crée et modifie les
-fichiers nécessaires, sans sortir du dossier.  Termine par un bref
+fichiers nécessaires, sans sortir du dossier.  Annonce chaque étape
+importante, au moment où tu la commences, par une seule phrase courte
+en français (ex. « Équipe 02 : évaluation (2/4) »).  Termine par un bref
 compte rendu en français, en texte brut (pas de tableau Markdown) :
 fichiers écrits ou modifiés, problèmes rencontrés ou signalés.\n")))
 
@@ -2221,23 +2419,31 @@ dans le tampon de sortie de l'agent."
                               (metal-agent--profil-prop :nom))))))
       (when (string-empty-p demande)
         (user-error "Demande vide"))
-      (let ((metal-agent--dossier-travail dossier)
+      (let ((fournisseur metal-agent-provider)
+            (metal-agent--dossier-travail dossier)
             (metal-agent--args-force args)
             (metal-agent-timeout metal-agent-timeout-agentique))
         (metal-agent--run-codex
          (metal-agent--prompt-agentique dossier demande)
          (format "agentique (%s)"
                  (file-name-nondirectory (directory-file-name dossier)))
-         (lambda (code _raw)
-           (let ((buf-name (metal-agent--current-buffer-name))
-                 (label (or (metal-agent--current-label) "Agent")))
+         (lambda (code raw)
+           ;; L'agent courant peut avoir changé pendant l'exécution :
+           ;; messages et reconnexion visent celui qui a été lancé.
+           (let* ((metal-agent-provider fournisseur)
+                  (buf-name (metal-agent--current-buffer-name))
+                  (label (or (metal-agent--current-label) "Agent")))
              (when-let* ((buf (get-buffer buf-name)))
                (display-buffer buf))
-             (if (= code 0)
-                 (message "%s a terminé dans %s — compte rendu dans %s."
-                          label (abbreviate-file-name dossier) buf-name)
+             (cond
+              ((and (/= code 0) (metal-agent--echec-auth-p code raw))
+               (metal-agent--signaler-non-authentifie))
+              ((= code 0)
+               (message "%s a terminé dans %s — compte rendu dans %s."
+                        label (abbreviate-file-name dossier) buf-name))
+              (t
                (message "Erreur %s (code %d) — voir %s."
-                        label code buf-name)))))))))
+                        label code buf-name))))))))))
 
 (defun metal-agent--router-agentique (&rest _)
   "Rediriger vers le mode agentique si le profil actif le demande.
@@ -2364,6 +2570,22 @@ voit un code de retour ≠ 0 et que cette regex matche, il propose
   "Retourne t si RAW contient un indice d'erreur d'authentification."
   (and (stringp raw)
        (string-match-p metal-agent-erreur-auth-regexp raw)))
+
+(defun metal-agent--echec-auth-p (code raw)
+  "Non-nil si une exécution (CODE, RAW) a échoué faute d'authentification.
+Plus strict que `metal-agent--erreur-auth-p', car RAW peut citer le
+contenu des fichiers lus (un travail d'étudiant qui parle de « login »
+ou d'« API key ») :
+- CODE non nul : seule la fin de la sortie, où la CLI écrit son erreur,
+  est examinée ;
+- CODE nul : seule une sortie très courte peut n'être qu'un message de
+  connexion."
+  (and (stringp raw)
+       (if (eql code 0)
+           (and (< (length raw) 600)
+                (metal-agent--erreur-auth-p raw))
+         (metal-agent--erreur-auth-p
+          (substring raw (max 0 (- (length raw) 1000)))))))
 
 (declare-function vterm "vterm")
 (declare-function ansi-term "term")
@@ -2811,10 +3033,12 @@ l'exécution d'un prompt."
             (error (funcall terminer 'inconnu t))))))))
 
 (defun metal-agent--auth-cache-lire (id)
-  "Entrée de cache encore fraîche pour ID, ou nil."
+  "Entrée de cache encore fraîche pour ID, ou nil.
+Un refus constaté à l'usage n'expire pas : voir `metal-agent-auth-refusee-p'."
   (let ((e (gethash id metal-agent--auth-cache)))
     (when (and e
                (or (null metal-agent-auth-ttl)
+                   (metal-agent-auth-refusee-p id)
                    (< (float-time (time-since (plist-get e :horodatage)))
                       metal-agent-auth-ttl)))
       e)))
@@ -2844,6 +3068,23 @@ Une erreur d'auth vue pendant une vraie exécution est la preuve la plus
 fiable qui soit : elle prime sur toute sonde."
   (when id
     (metal-agent--auth-cache-ecrire id etat 'usage)))
+
+(defun metal-agent-auth-refusee-p (id)
+  "Non-nil si la dernière requête réelle de ID a été refusée faute de session.
+Ce constat prime sur la présence d'identifiants : une session expirée
+laisse son fichier ou son entrée de trousseau en place, et même
+`claude auth status' continue de la dire connectée.  Il tient jusqu'à
+la prochaine reconnexion (`metal-agent-auth-invalider') ou requête
+réussie."
+  (let ((e (gethash id metal-agent--auth-cache)))
+    (and (eq (plist-get e :etat) 'non)
+         (eq (plist-get e :canal) 'usage))))
+
+(defun metal-agent--auth-noter-resultat (id code raw)
+  "Déduire l'état d'auth de ID d'une exécution terminée (CODE, RAW).
+Une erreur sans rapport avec l'authentification ne change rien."
+  (cond ((metal-agent--echec-auth-p code raw) (metal-agent-auth-noter id 'non))
+        ((eql code 0)                         (metal-agent-auth-noter id 'oui))))
 
 (defun metal-agent-etat-auth (id &optional forcer)
   "État d'auth de ID : `oui', `non', `inconnu' ou `en-cours'.
@@ -2963,11 +3204,14 @@ contrairement au panneau qui l'exécute en arrière-plan."
                                       (format "%s  (variable non définie)"
                                               (car c))))))))
             (let* ((etat-fic (metal-agent--auth-etat-fichiers id))
+                   (refusee (metal-agent-auth-refusee-p id))
                    (verdict (cond ((not bin) 'inconnu)
+                                  (refusee 'non)
                                   ((eq etat-env 'oui) 'oui)
                                   ((memq etat-sonde '(oui non)) etat-sonde)
                                   (t etat-fic)))
                    (canal (cond ((not bin) 'absent)
+                                (refusee 'usage)
                                 ((eq etat-env 'oui) 'env)
                                 ((memq etat-sonde '(oui non)) 'sonde)
                                 (t 'fichiers))))
@@ -4762,7 +5006,7 @@ correspond à l'extension de SORTIE ; sinon retourne TEXTE entier."
      ((/= code 0)
       (metal-agent-lot--echec
        lot fichier
-       (if (metal-agent--erreur-auth-p raw)
+       (if (metal-agent--echec-auth-p code raw)
            "agent non authentifié"
          (format "erreur de l'agent (code %d)" code))))
      ((setq question

@@ -556,23 +556,51 @@ Faux si :auth-mode est `externe' ou si aucun mecanisme n'est fourni."
 Ordre : :auth-verifier > :auth-commande (code 0) > :auth-fichiers >
 :auth-env.  Pour un agent non verifiable (:auth-mode externe ou aucun
 mecanisme), retourne nil — l'affichage utilisera un statut neutre via
-`metal-deps--agent-auth-verifiable-p'."
+`metal-deps--agent-auth-verifiable-p'.
+
+Ces mecanismes constatent que des identifiants EXISTENT, pas que la
+session est encore valide.  Un refus constate a l'usage
+(`metal-agent-auth-refusee-p') l'emporte donc sur eux."
   (let ((verifier (plist-get spec :auth-verifier))
         (commande (plist-get spec :auth-commande))
         (fichiers (plist-get spec :auth-fichiers))
-        (env-vars (plist-get spec :auth-env)))
-    (or (and verifier (functionp verifier)
-             (ignore-errors (funcall verifier)))
-        (and commande (listp commande)
-             (ignore-errors
-               (zerop (apply #'call-process (car commande) nil nil nil
-                             (cdr commande)))))
-        (and fichiers
-             (cl-some (lambda (f) (file-exists-p (expand-file-name f))) fichiers))
-        (and env-vars
-             (cl-some (lambda (v) (let ((val (getenv v)))
-                                    (and val (not (string-empty-p val)))))
-                      env-vars)))))
+        (env-vars (plist-get spec :auth-env))
+        (id (car (rassq spec metal-deps-agents-catalogue))))
+    (unless (and id (fboundp 'metal-agent-auth-refusee-p)
+                 (metal-agent-auth-refusee-p id))
+      (or (and verifier (functionp verifier)
+               (ignore-errors (funcall verifier)))
+          (and commande (listp commande)
+               (ignore-errors
+                 (zerop (apply #'call-process (car commande) nil nil nil
+                               (cdr commande)))))
+          (and fichiers
+               (cl-some (lambda (f) (file-exists-p (expand-file-name f))) fichiers))
+          (and env-vars
+               (cl-some (lambda (v) (let ((val (getenv v)))
+                                      (and val (not (string-empty-p val)))))
+                        env-vars))))))
+
+(declare-function metal-agent-auth-refusee-p "metal-agent" (id))
+(declare-function metal-deps--rendre-etat "metal-deps" (&optional sans-afficher))
+(defvar metal-deps--cache-chaud)
+(defvar metal-deps--assistant-tampon)
+
+(defun metal-deps--redessiner-apres-auth (&rest _)
+  "Redessiner l'Assistant deja ouvert quand l'etat d'auth d'un agent change.
+Differe : le changement est signale depuis le sentinel d'un processus."
+  (run-with-timer
+   0 nil
+   (lambda ()
+     (let* ((buf (get-buffer metal-deps--assistant-tampon))
+            (win (and buf (get-buffer-window buf t))))
+       (when (and buf metal-deps--cache-chaud)
+         (ignore-errors
+           (if win
+               (with-selected-window win (metal-deps--rendre-etat t))
+             (metal-deps--rendre-etat t))))))))
+
+(add-hook 'metal-agent-auth-changement-hook #'metal-deps--redessiner-apres-auth)
 
 ;;; ──────────────────────────────────────────────────────────────────
 ;;;  Affichage unifie : tout agent vient du catalogue (fichier)
