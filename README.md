@@ -4,9 +4,9 @@
 
 ## Manuel de référence
 
-### [Télécharger le manuel (PDF)](https://github.com/JacquesLadouceur/metalemacs/raw/main/MetalEmacs-Guide.pdf)
+### [Ouvrir le manuel (PDF)](https://github.com/JacquesLadouceur/metalemacs/blob/main/MetalEmacs-Guide.pdf)
 
-Le manuel explique l'installation, les notions de base d'Emacs et chaque partie de MetalEmacs : Python, Prolog, Org-mode, Quarto, présentations, calendrier, agents IA, notes et signets. On peut aussi le [lire en ligne](https://github.com/JacquesLadouceur/metalemacs/blob/main/MetalEmacs-Guide.pdf) sur GitHub.
+Le manuel explique l'installation, les notions de base d'Emacs et chaque partie de MetalEmacs : Python, Prolog, Org-mode, Quarto, présentations, calendrier, agents IA, notes et signets. On peut aussi le [télécharger](https://github.com/JacquesLadouceur/metalemacs/raw/main/MetalEmacs-Guide.pdf).
 
 ## Installer ou désinstaller
 
