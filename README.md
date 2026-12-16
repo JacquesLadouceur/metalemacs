@@ -2,6 +2,22 @@
 
 **MetalEmacs** est une distribution Emacs personnalisée et multiplateforme, conçue à l'origine pour les étudiants de mes cours en traitement automatique du langage (TAL) à l'Université Laval. *Metal* est l'acronyme de **M**on **E**nvironnement pour le **T**raitement **A**utomatique du **L**angage.
 
+> [!IMPORTANT]
+> **La mise à jour de MetalEmacs échoue ?** C'est normal pour les versions
+> installées avant le 15 décembre 2026 : l'ancienne commande de mise à jour
+> ne peut pas récupérer la version actuelle. Fermez Emacs, ouvrez un terminal
+> (PowerShell sous Windows) et lancez ces deux commandes, l'une après l'autre :
+>
+> ```
+> git -C "$HOME/.emacs.d" fetch origin
+> git -C "$HOME/.emacs.d" reset --hard origin/main
+> ```
+>
+> Relancez ensuite Emacs. Cette opération n'est à faire qu'une fois. Comme lors
+> d'une mise à jour habituelle, vos fichiers personnels (`perso.el`,
+> `metal-prefs.el`, `metal-custom.el`, `.authinfo`) sont conservés, mais les
+> modifications apportées aux fichiers de MetalEmacs sont écrasées.
+
 ## Manuel de référence
 
 ### [Ouvrir le manuel (PDF)](https://github.com/JacquesLadouceur/metalemacs/blob/main/MetalEmacs-Guide.pdf)
