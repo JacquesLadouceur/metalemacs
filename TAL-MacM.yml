@@ -14,6 +14,7 @@ dependencies:
   - chardet
   - tqdm
   - pyinstaller
+  - pyuca
   - ipykernel
   - ipython
   - spacy
