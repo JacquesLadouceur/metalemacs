@@ -265,21 +265,98 @@ normal."
                                     outline-minor-mode-map)))))
 
 ;; S-TAB : plier tout ou tout déplier
-(defvar metal-outline-global-state 'expanded
-  "Mémorise l'état global du pliage.")
+(defvar-local metal-outline-global-state nil
+  "Niveau de titre actuellement affiché par Maj-Tab, ou nil.
+nil signifie que le tampon n'a pas encore été plié par Maj-Tab (ou
+qu'il est entièrement déployé) ; sinon, c'est le niveau le plus
+profond dont les titres sont visibles.  Propre à chaque tampon.")
+
+(defun metal-outline--titres ()
+  "Retourner la liste des titres Markdown du tampon, en ordre.
+Chaque élément est (POSITION . NIVEAU), NIVEAU étant le nombre de `#'.
+La front matter YAML et les blocs de code (où `# ...' est un
+commentaire Python, pas un titre) sont ignorés.  Le repérage est fait
+ici plutôt que par `outline-level' : sous polymode, markdown-mode
+croit parfois un titre situé dans un bloc de code et lui donne le
+niveau 7, ce qui le fait disparaître au pliage."
+  (save-excursion
+    (save-restriction
+      (widen)
+      (goto-char (point-min))
+      ;; Sauter la front matter YAML.
+      (when (looking-at "^---[ \t]*$")
+        (forward-line 1)
+        (if (re-search-forward "^\\(---\\|\\.\\.\\.\\)[ \t]*$" nil t)
+            (forward-line 1)
+          (goto-char (point-min))))
+      (let ((titres nil)
+            (cloture nil))
+        (while (not (eobp))
+          (cond
+           ;; Fin d'un bloc de code ouvert.
+           (cloture
+            (when (looking-at (concat "^[ \t]*" (regexp-quote cloture) "[ \t]*$"))
+              (setq cloture nil)))
+           ;; Début d'un bloc de code (``` ou ~~~).
+           ((looking-at "^[ \t]*\\(```+\\|~~~+\\)")
+            (setq cloture (match-string 1)))
+           ;; Titre Markdown.
+           ((looking-at "^\\(#+\\)[ \t]")
+            (push (cons (point) (length (match-string 1))) titres)))
+          (forward-line 1))
+        (nreverse titres)))))
+
+(defun metal-outline--plier-au-niveau (titres niveau)
+  "Plier le tampon en ne laissant visibles que les TITRES de niveau <= NIVEAU.
+TITRES est la liste retournée par `metal-outline--titres'."
+  (save-restriction
+    (widen)
+    (when titres
+      ;; Tout cacher à partir du premier titre...
+      (outline-flag-region (caar titres) (point-max) t)
+      ;; ...puis rendre visible la ligne de chaque titre retenu.
+      (dolist (titre titres)
+        (when (<= (cdr titre) niveau)
+          (let ((debut (car titre)))
+            (outline-flag-region
+             (if (> debut (point-min)) (1- debut) debut)
+             (save-excursion (goto-char debut) (line-end-position))
+             nil)))))))
 
 (defun metal-outline-shifttab ()
-  "Bascule entre tout plié et tout déplié."
+  "Parcourir les niveaux de titres du document.
+Le premier appel plie tout et n'affiche que le plus haut niveau présent
+(les `#' s'il y en a, sinon les `##', etc.).  Chaque appel suivant
+ajoute le niveau inférieur : `#' et `##', puis `#', `##' et `###', etc.
+Lorsque tous les niveaux sont affichés, l'appel suivant replie tout et
+revient au plus haut niveau.  S'il n'existe qu'un seul niveau de titres,
+Maj-Tab alterne entre ce niveau et le document entièrement déployé."
   (interactive)
-  (if (eq metal-outline-global-state 'expanded)
-      (progn
-        (hide-sublevels 1)
-        (setq metal-outline-global-state 'collapsed))
-    (progn
-      (show-all)
-      (setq metal-outline-global-state 'expanded))))
+  (let* ((titres (metal-outline--titres))
+         (niveaux (sort (delete-dups (mapcar #'cdr titres)) #'<))
+         (courant metal-outline-global-state)
+         (suivant (and courant (car (seq-filter (lambda (n) (> n courant))
+                                                niveaux)))))
+    (cond
+     ((null titres)
+      (message "Aucun titre dans ce document."))
+     ;; Un seul niveau : alterner entre plié et déployé.
+     ((and courant (null (cdr niveaux)))
+      (outline-show-all)
+      (setq metal-outline-global-state nil))
+     ;; Niveau suivant disponible : l'ajouter.
+     (suivant
+      (metal-outline--plier-au-niveau titres suivant)
+      (setq metal-outline-global-state suivant))
+     ;; Premier appel, ou tous les niveaux déjà affichés : revenir au haut.
+     (t
+      (metal-outline--plier-au-niveau titres (car niveaux))
+      (setq metal-outline-global-state (car niveaux))))))
 
-(define-key outline-minor-mode-map (kbd "<backtab>") #'metal-outline-shifttab)
+;; Désactivé pour essayer le comportement standard : Maj-Tab revient à
+;; `markdown-shifttab' (cycle OVERVIEW → CONTENTS → SHOW ALL de markdown-mode).
+;; Pour retrouver le parcours niveau par niveau, décommenter la ligne suivante.
+;; (define-key outline-minor-mode-map (kbd "<backtab>") #'metal-outline-shifttab)
 
 ;; M-up / M-down : déplacer une section (diapositive) vers le haut/bas
 (define-key outline-minor-mode-map (kbd "M-<up>")   #'outline-move-subtree-up)
@@ -322,6 +399,19 @@ Un modèle trouvé ici l'emporte sur celui livré avec MetalEmacs (sous-dossier
 `modeles/' de `user-emacs-directory'), suivant la même convention que les
 profils agentiques : une personnalisation survit ainsi aux mises à jour.")
 
+(defun metal-quarto--auteur ()
+  "Nom de l'auteur à inscrire dans un nouvel en-tête.
+Le nom complet du compte (`user-full-name') s'il ressemble à un vrai nom
+\(au moins deux mots) ; sinon « Auteur », à remplacer à la main."
+  (if (and (stringp user-full-name)
+           (string-match-p "[[:alpha:]]+[[:space:]]+[[:alpha:]]" user-full-name))
+      (string-trim user-full-name)
+    "Auteur"))
+
+(defun metal-quarto--modele-remplir (texte)
+  "Remplacer dans TEXTE les champs d'un modèle : {{auteur}}."
+  (replace-regexp-in-string "{{auteur}}" (metal-quarto--auteur) texte t t))
+
 (defun metal-quarto--modele (nom)
   "Retourner le contenu du modèle NOM, personnel d'abord, livré ensuite.
 Signale une erreur si aucun des deux n'existe : mieux vaut un message clair
@@ -330,10 +420,12 @@ aurait divergé du modèle réel."
   (let ((perso (expand-file-name nom metal-quarto-modeles-dir))
         (livre (expand-file-name (concat "modeles/" nom) user-emacs-directory)))
     (cond
-     ((file-exists-p perso) (with-temp-buffer (insert-file-contents perso)
-                                              (buffer-string)))
-     ((file-exists-p livre) (with-temp-buffer (insert-file-contents livre)
-                                              (buffer-string)))
+     ((file-exists-p perso) (metal-quarto--modele-remplir
+                             (with-temp-buffer (insert-file-contents perso)
+                                               (buffer-string))))
+     ((file-exists-p livre) (metal-quarto--modele-remplir
+                             (with-temp-buffer (insert-file-contents livre)
+                                               (buffer-string))))
      (t (user-error "Modèle Quarto introuvable : %s (cherché dans %s et %s)"
                     nom metal-quarto-modeles-dir
                     (expand-file-name "modeles/" user-emacs-directory))))))
@@ -346,6 +438,10 @@ fichier que celui écrit dans `_metadata.yml' par
 plusieurs fichiers ne peuvent donc pas diverger."
   (concat "---\n"
           "title: \"" (or titre "Titre") "\"\n"
+          "author: \"" (metal-quarto--auteur) "\"\n"
+          ;; « today » : Quarto inscrit la date du rendu, dans la langue
+          ;; du document (lang: fr → « 20 décembre 2026 »).
+          "date: today\n"
           (metal-quarto--modele "quarto-config.txt")
           "---\n\n"))
 

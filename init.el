@@ -993,6 +993,8 @@ L'argument FRAME est ignore (garde pour compatibilite)."
 (with-eval-after-load 'metal-agents-formulaire
   (require 'metal-agents-formulaire-detection))
 
+(autoload 'metal-verifier-installation "metal-verification" nil t)
+
 ;; ===============================
 ;;  TREEMACS [EXTERNE]
 ;; ===============================
@@ -2142,5 +2144,8 @@ Un entier positif ajoute de l'espace vertical entre les lignes."
 (unless (server-running-p)
   (server-start))
 
+(load (expand-file-name "metal-diagnostic-gel.el" user-emacs-directory) t)
+
 ;; Message de démarrage avec info MetalEmacs
 (message "init.el chargé - MetalEmacs v1.1 actif (C-c m a = Assistant, C-c m d = Diagnostic)")
+

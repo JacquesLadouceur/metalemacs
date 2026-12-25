@@ -1,0 +1,5 @@
+# -*- mode: snippet -*-
+# name: Document - Lien web
+# key: olien
+# --
+[${1:`(if (and yas-selected-text (not (string-prefix-p "http" yas-selected-text))) yas-selected-text "texte")`}](${2:`(if (and yas-selected-text (string-prefix-p "http" yas-selected-text)) yas-selected-text "https://")`})$0

@@ -255,6 +255,9 @@ Sans région ni mot, insère un \\textcolor vide, le point à l'intérieur."
                                    "Document - Lien fichier"
                                    :active region
                                    :help "Sélectionner d'abord le chemin du fichier")
+      (metal-quarto--entree-snippet "Lien web"
+                                   "Document - Lien web"
+                                   :help "La sélection devient le texte ou l'URL du lien")
       "---"
       (metal-quarto--entree-snippet "Texte centré" "Centrer")
       (metal-quarto--entree-snippet "Espacement vertical" "Espacement vertical")
@@ -311,98 +314,33 @@ dont seule la front matter (jusqu'au second `---') est reprise."
 
 ;;; ─── Diapositives (Beamer) ──────────────────────────────────────────
 
-(defun metal-quarto--titre-diapo ()
-  "Position du titre `## ' (slide-level 2) qui précède le point, ou nil."
-  (save-excursion
-    (end-of-line)
-    (and (re-search-backward "^##[ \t]" nil t) (point))))
-
-(defun metal-quarto--regexp-classe (classe)
-  "Expression régulière de l'attribut .CLASSE et des blancs qui le précèdent."
-  (concat "[ \t]*\\." (regexp-quote classe) "\\b"))
-
-(defun metal-quarto--diapo-classe-p (classe)
-  "Non nil si le titre de la diapositive courante porte .CLASSE."
-  (let ((pos (metal-quarto--titre-diapo)))
-    (and pos
-         (save-excursion
-           (goto-char pos)
-           (re-search-forward (metal-quarto--regexp-classe classe)
-                              (line-end-position) t))
-         t)))
-
-(defun metal-quarto--retirer-classe (classe)
-  "Retirer .CLASSE des attributs de la ligne courante.
-Un bloc d'attributs devenu vide est retiré.  Retourne CLASSE si elle
-était présente, nil sinon."
-  (save-excursion
-    (goto-char (line-beginning-position))
-    (when (re-search-forward (metal-quarto--regexp-classe classe)
-                             (line-end-position) t)
-      (replace-match "")
-      (goto-char (line-beginning-position))
-      (when (re-search-forward "[ \t]*{[ \t]*}[ \t]*$" (line-end-position) t)
-        (replace-match ""))
-      classe)))
-
-(defun metal-quarto--ajouter-classe (classe)
-  "Ajouter .CLASSE aux attributs de la ligne courante.
-Un bloc d'attributs déjà présent ({#id .classe}) est complété."
-  (save-excursion
-    (goto-char (line-beginning-position))
-    (if (re-search-forward "{\\([^}]*\\)}[ \t]*$" (line-end-position) t)
-        (progn (goto-char (match-end 1))
-               (insert " ." classe))
-      (end-of-line)
-      (skip-chars-backward " \t")
-      (insert " {." classe "}"))))
-
-(defun metal-quarto--basculer-classe-diapo (classe active retiree
-                                                   &optional incompatibles)
-  "Basculer .CLASSE sur le titre de la diapositive courante.
-ACTIVE et RETIREE sont les messages affichés.  Les classes INCOMPATIBLES
-présentes sont retirées quand CLASSE est ajoutée."
-  (let ((pos (metal-quarto--titre-diapo)))
-    (unless pos
-      (user-error "Aucun titre de diapositive (##) avant le point"))
-    (save-excursion
-      (goto-char pos)
-      (if (metal-quarto--retirer-classe classe)
-          (message "%s" retiree)
-        (let ((otees (delq nil (mapcar #'metal-quarto--retirer-classe
-                                       incompatibles))))
-          (metal-quarto--ajouter-classe classe)
-          (message "%s%s" active
-                   (if otees
-                       (format " (%s retiré : incompatible)"
-                               (mapconcat (lambda (c) (concat "{." c "}"))
-                                          otees ", "))
-                     "")))))))
-
 (defun metal-quarto-diapo-shrink ()
   "Basculer l'attribut {.shrink} sur le titre de la diapositive courante.
 La diapositive est le titre `## ' (slide-level 2) qui précède le point.
-Incompatible avec {.allowframebreaks}, retiré au besoin.
-
-Attention : Beamer met le contenu réduit à l'échelle, mais pas les zones
-cliquables des liens, qui se retrouvent hors de la page.  Placer les
-liens dans le titre de la diapositive, qui n'est pas réduit."
+Un bloc d'attributs déjà présent ({#id .classe}) est complété."
   (interactive)
-  (metal-quarto--basculer-classe-diapo
-   "shrink" "Réduction automatique activée" "Réduction automatique retirée"
-   '("allowframebreaks")))
-
-(defun metal-quarto-diapo-multipages ()
-  "Basculer {.allowframebreaks} sur le titre de la diapositive courante.
-Beamer répartit alors le contenu trop long (un long listing, par exemple)
-sur autant de diapositives que nécessaire, numérotées dans le titre.
-Incompatible avec {.shrink}, retiré au besoin."
-  (interactive)
-  (metal-quarto--basculer-classe-diapo
-   "allowframebreaks"
-   "Découpage sur plusieurs diapositives activé"
-   "Découpage sur plusieurs diapositives retiré"
-   '("shrink")))
+  (save-excursion
+    (end-of-line)
+    (unless (re-search-backward "^##[ \t]" nil t)
+      (user-error "Aucun titre de diapositive (##) avant le point"))
+    (let ((fin (line-end-position)))
+      (cond
+       ((re-search-forward "[ \t]*\\.shrink\\b" fin t)
+        (replace-match "")
+        ;; Bloc devenu vide : le retirer.
+        (goto-char (line-beginning-position))
+        (when (re-search-forward "[ \t]*{[ \t]*}[ \t]*$" fin t)
+          (replace-match ""))
+        (message "Réduction automatique retirée"))
+       ((re-search-forward "{\\([^}]*\\)}[ \t]*$" fin t)
+        (goto-char (match-end 1))
+        (insert " .shrink")
+        (message "Réduction automatique activée"))
+       (t
+        (end-of-line)
+        (skip-chars-backward " \t")
+        (insert " {.shrink}")
+        (message "Réduction automatique activée"))))))
 
 (defun metal-quarto-menu-diapo ()
   "Menu des outils de diapositive Beamer."
@@ -412,11 +350,7 @@ Incompatible avec {.shrink}, retiré au besoin."
    (list
     ["Nouvelle diapositive" metal-quarto-titre-2]
     (metal-quarto--entree-snippet "Renvoi à la diapositive suivante" "Diapo suivante")
-    ["Réduire si le contenu déborde {.shrink}" metal-quarto-diapo-shrink
-     :style toggle :selected (metal-quarto--diapo-classe-p "shrink")]
-    ["Répartir sur plusieurs diapositives {.allowframebreaks}"
-     metal-quarto-diapo-multipages
-     :style toggle :selected (metal-quarto--diapo-classe-p "allowframebreaks")]
+    ["Réduire si le contenu déborde {.shrink}" metal-quarto-diapo-shrink]
     "---"
     (metal-quarto--entree-snippet "Code en petite police (\\tiny)" "Code - Police (\\tiny)")
     (metal-quarto--entree-snippet "Taille de police précise" "Police - Taille précise")
@@ -650,12 +584,24 @@ Retourne son chemin.  Le thème doit passer par `format: revealjs:' :
 `-M theme:' n'est que de la métadonnée Pandoc.  Un en-tête qui déclare
 lui-même `format: revealjs:' garde la priorité (les métadonnées d'un
 --metadata-file passent après celles du document)."
-  (let ((theme (metal-quarto--theme-html))
-        (fichier (make-temp-file "metal-revealjs-" nil ".yml")))
+  (let* ((theme (metal-quarto--theme-html))
+         ;; Options du panneau des réglages (bloc `metal-diaporama:' de
+         ;; l'en-tête, que Quarto ignore) ; numéro de diapositive par défaut.
+         (options (delq nil
+                        (mapcar (lambda (cle)
+                                  (let ((v (metal-quarto--yaml-lire
+                                            '("metal-diaporama") cle)))
+                                    (and v (cons cle v))))
+                                '("transition" "slide-number" "controls"
+                                  "progress" "center" "incremental"))))
+         (fichier (make-temp-file "metal-revealjs-" nil ".yml")))
+    (unless (assoc "slide-number" options)
+      (push (cons "slide-number" "true") options))
     (with-temp-file fichier
       (insert "format:\n  revealjs:\n"
               "    theme: " theme "\n"
-              "    slide-number: true\n"
+              (mapconcat (lambda (o) (format "    %s: %s\n" (car o) (cdr o)))
+                         options "")
               "    format-links: false\n"))
     fichier))
 

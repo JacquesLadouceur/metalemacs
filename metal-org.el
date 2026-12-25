@@ -213,7 +213,9 @@
 ;;   (org-beamer-export-to-pdf))
 
 (defun my/org-compile ()
-  "Compile le fichier org selon la directive #+OUTPUT_TYPE."
+  "Compile le fichier org selon la directive #+OUTPUT_TYPE.
+Sans directive, le fichier est produit comme un document (article),
+pas comme une présentation."
   (interactive)
   (save-buffer)
   (let ((output-type (save-excursion
@@ -222,9 +224,9 @@
                               "^#\\+OUTPUT_TYPE:\\s-*\\(.+\\)" nil t)
                          (string-trim (match-string 1))))))
     (pcase output-type
-      ("presentation" (org-beamer-export-to-pdf))
-      ("document"     (org-latex-export-to-pdf))
-      (_              (message "OUTPUT_TYPE non reconnu : %s" output-type)))))
+      ("presentation"     (org-beamer-export-to-pdf))
+      ((or "document" 'nil) (org-latex-export-to-pdf))
+      (_                  (message "OUTPUT_TYPE non reconnu : %s" output-type)))))
 
 ;; ============================================================
 ;;  3. TAB / SHIFT-TAB DANS ORG
@@ -490,8 +492,7 @@ Si aucun texte mis en forme n'est trouvé, ne sélectionne rien."
       (tab-line-mode 1))
     (switch-to-buffer-other-window buffer-name)
     (message "Mots en italique extraits dans le buffer '%s'." buffer-name)))
-
-
+   
 
 (defun extraire-souligne ()
   "Extraire les mots/expressions soulignés (_..._) du buffer courant."
@@ -667,6 +668,344 @@ buffer d'extraction comme `*ITALIQUES*`), la fonction y active
               (bound-and-true-p orgtbl-mode))
       (save-excursion (goto-char beg) (org-table-align)))))
 
+;; ------------------------------------------------------------
+;;  Ajuster une table Org à la largeur de la fenêtre
+;; ------------------------------------------------------------
+;;
+;;   C-c l      `metal-org-table-ajuster'   adapter la table à la fenêtre
+;;   C-c L      `metal-org-table-retablir'  revenir à une ligne par rangée
+;;
+;; Les cellules trop longues sont réparties sur plusieurs lignes, et un
+;; filet sépare les rangées. La ligne « #+ATTR_METAL: :ajuste t », placée
+;; juste au-dessus de la table, indique que chaque bloc entre deux filets
+;; est une seule rangée : on peut donc réajuster la table après un
+;; changement de fenêtre, ou la rétablir. « :filets » garde la position
+;; des filets d'origine (nombre de rangées situées au-dessus de chacun).
+
+(defconst metal-org-table--marque-re
+  "^[ \t]*#\\+ATTR_METAL:.*:ajuste t.*$"
+  "Ligne qui signale une table ajustée par `metal-org-table-ajuster'.")
+
+(defconst metal-org-table--insecable-re
+  (concat "\\(?:\\[\\[[^]\n]+\\]\\(?:\\[[^]\n]+\\]\\)?\\]"  ; lien
+          "\\|\\\\(.+?\\\\)"                                ; formule \(...\)
+          "\\|~[^~ \n]\\(?:[^~\n]*[^~ \n]\\)?~"             ; code
+          "\\|=[^= \n]\\(?:[^=\n]*[^= \n]\\)?=\\)")         ; verbatim
+  "Éléments Org qui doivent rester entiers sur une même ligne.")
+
+(defconst metal-org-table--emphase-re
+  (concat "\\(?:\\*[^* \n]\\(?:[^*\n]*[^* \n]\\)?\\*"       ; gras
+          "\\|/[^/ \n]\\(?:[^/\n]*[^/ \n]\\)?/"             ; italique
+          "\\|_[^_ \n]\\(?:[^_\n]*[^_ \n]\\)?_"             ; souligné
+          "\\|\\+[^+ \n]\\(?:[^+\n]*[^+ \n]\\)?\\+\\)"      ; barré
+          "\\(?:[^[:alnum:]*/_+]\\|\\'\\)")
+  "Passage mis en forme, suivi d'un caractère qui n'est pas une lettre.")
+
+(defun metal-org-table--largeur-texte (texte)
+  "Largeur affichée de TEXTE ; un lien compte pour sa description."
+  (string-width
+   (if (bound-and-true-p org-link-descriptive)
+       (replace-regexp-in-string
+        "\\[\\[\\([^]\n]+\\)\\]\\(?:\\[\\([^]\n]+\\)\\]\\)?\\]"
+        (lambda (m) (or (match-string 2 m) (match-string 1 m)))
+        texte t t)
+     texte)))
+
+(defun metal-org-table--mots (texte)
+  "Découper TEXTE en mots ; un lien ou un extrait de code compte pour un mot.
+Dans un passage mis en forme, chaque mot reçoit ses propres marques :
+« *un deux* » donne « *un* » et « *deux* ». La propriété `metal-suite'
+du second permet à `metal-org-table--joindre' de les réunir."
+  (let ((mots nil) (pos 0) (fin (length texte)))
+    (while (string-match "[^ \t\n]" texte pos)
+      (let* ((debut (match-beginning 0)) (p debut) (prefixe "") (suite nil))
+        (while (and (< p fin) (not (memq (aref texte p) '(?\s ?\t ?\n))))
+          (let ((ouvrant (or (= p debut)
+                             (memq (aref texte (1- p))
+                                   '(?\( ?' ?\" ?{ ?- ?’ ?«)))))
+            (cond
+             ;; Lien, formule, code : un seul bloc.
+             ((and (or ouvrant (memq (aref texte p) '(?\[ ?\\)))
+                   (eq (string-match metal-org-table--insecable-re texte p) p))
+              (setq p (match-end 0)))
+             ;; Mise en forme : un morceau par mot (ou par lien).
+             ((and ouvrant
+                   (eq (string-match metal-org-table--emphase-re texte p) p))
+              (let* ((marque (substring texte p (1+ p)))
+                     (f (string-match (regexp-quote marque) texte (1+ p)))
+                     (morceaux (metal-org-table--mots
+                                (substring texte (1+ p) f))))
+                (setq prefixe (substring texte debut p))
+                (while (cdr morceaux)
+                  (push (metal-org-table--morceau
+                         prefixe marque (pop morceaux) suite)
+                        mots)
+                  (setq prefixe "" suite t))
+                (setq prefixe (metal-org-table--morceau
+                               prefixe marque (car morceaux) suite)
+                      p (1+ f)
+                      debut p)))
+             (t (setq p (1+ p))))))
+        (push (concat prefixe (substring texte debut p)) mots)
+        (setq pos p)))
+    ;; Deux passages voisins de même marque (« *a* *b* ») restent
+    ;; ensemble : séparés, ils seraient confondus avec un seul passage.
+    (let ((resultat nil))
+      (dolist (mot (nreverse mots))
+        (if (and resultat
+                 (not (get-text-property 0 'metal-suite mot))
+                 (metal-org-table--meme-marque-p (car resultat) mot))
+            (setcar resultat (concat (car resultat) " " mot))
+          (push mot resultat)))
+      (nreverse resultat))))
+
+(defun metal-org-table--morceau (prefixe marque mot suite)
+  "Entourer MOT de MARQUE après PREFIXE ; SUITE s'il continue un passage."
+  (let ((m (concat prefixe marque mot marque)))
+    (if suite (propertize m 'metal-suite t) m)))
+
+(defun metal-org-table--meme-marque-p (a b)
+  "Non-nil si A se termine et si B commence par la même marque Org."
+  (and (not (string-empty-p a)) (not (string-empty-p b))
+       (eq (aref a (1- (length a))) (aref b 0))
+       (memq (aref b 0) '(?* ?/ ?_ ?+))))
+
+(defun metal-org-table--joindre (a b fusion)
+  "Joindre A et B par une espace ; si FUSION, réunir le passage mis en forme."
+  (if (and fusion (metal-org-table--meme-marque-p a b))
+      (concat (substring a 0 -1) " " (substring b 1))
+    (concat a " " b)))
+
+(defun metal-org-table--decouper (texte largeur)
+  "Répartir TEXTE sur des lignes d'au plus LARGEUR colonnes affichées.
+Un mot plus long que LARGEUR reste entier. Retourne au moins une ligne."
+  (let ((lignes nil) (ligne nil))
+    (dolist (mot (metal-org-table--mots texte))
+      (let ((essai (if ligne
+                       (metal-org-table--joindre
+                        ligne mot (get-text-property 0 'metal-suite mot))
+                     mot)))
+        (if (or (null ligne)
+                (<= (metal-org-table--largeur-texte essai) largeur))
+            (setq ligne essai)
+          (push ligne lignes)
+          (setq ligne mot))))
+    (mapcar #'substring-no-properties
+            (nreverse (cons (or ligne "") lignes)))))
+
+(defun metal-org-table--largeurs (rangees disponible)
+  "Largeur de chaque colonne de RANGEES pour tenir dans DISPONIBLE colonnes.
+Les colonnes étroites gardent leur largeur ; les plus larges se
+partagent le reste. Aucune n'est plus étroite que son mot le plus long."
+  (let* ((colonnes (apply #'cl-mapcar #'list rangees))
+         (naturelles (mapcar (lambda (col)
+                               (apply #'max 1 (mapcar #'metal-org-table--largeur-texte col)))
+                             colonnes))
+         (minimales (mapcar
+                     (lambda (col)
+                       (apply #'max 1
+                              (mapcar #'metal-org-table--largeur-texte
+                                      (mapcan #'metal-org-table--mots
+                                              (copy-sequence col)))))
+                     colonnes))
+         (plafond (apply #'max naturelles))
+         (calcul (lambda (p)
+                   (cl-mapcar (lambda (n m) (max m (min n p)))
+                              naturelles minimales)))
+         (largeurs (funcall calcul plafond)))
+    (while (and (> plafond 1) (> (apply #'+ largeurs) disponible))
+      (setq plafond (1- plafond)
+            largeurs (funcall calcul plafond)))
+    ;; Distribuer les quelques colonnes perdues par l'arrondi.
+    (let ((reste (- disponible (apply #'+ largeurs))))
+      (cl-mapcar (lambda (l n)
+                   (if (and (> reste 0) (< l n))
+                       (progn (setq reste (1- reste)) (1+ l))
+                     l))
+                 largeurs naturelles))))
+
+(defun metal-org-table--lire (par-blocs)
+  "Lire la table au point. Retourner (RANGEES . FILETS).
+RANGEES est une liste de listes de cellules, toutes de même longueur.
+FILETS donne, pour chaque filet, le nombre de rangées au-dessus de lui.
+Si PAR-BLOCS est non-nil, les lignes situées entre deux filets sont
+réunies en une seule rangée ; la valeur `ajustee' indique une table
+répartie par `metal-org-table-ajuster'."
+  (let ((rangees nil) (filets nil) (bloc nil))
+    (cl-flet ((fermer ()
+                (when bloc
+                  (let* ((lignes (nreverse bloc))
+                         (n (apply #'max (mapcar #'length lignes))))
+                    (push (cl-loop for i below n collect
+                                   (let ((parties
+                                          (delete "" (mapcar
+                                                      (lambda (l)
+                                                        (or (nth i l) ""))
+                                                      lignes))))
+                                     (if parties
+                                         (cl-reduce
+                                          (lambda (a b)
+                                            (metal-org-table--joindre
+                                             a b (eq par-blocs 'ajustee)))
+                                          parties)
+                                       "")))
+                          rangees))
+                  (setq bloc nil))))
+      (dolist (ligne (org-table-to-lisp
+                      (buffer-substring-no-properties
+                       (org-table-begin) (org-table-end))))
+        (cond ((eq ligne 'hline)
+               (fermer)
+               (cl-pushnew (length rangees) filets))
+              (par-blocs (push ligne bloc))
+              (t (push ligne rangees))))
+      (fermer))
+    (let ((n (apply #'max 0 (mapcar #'length rangees))))
+      (cons (mapcar (lambda (r)
+                      (append r (make-list (- n (length r)) "")))
+                    (nreverse rangees))
+            (nreverse filets)))))
+
+(defun metal-org-table--marque ()
+  "Position de la ligne #+ATTR_METAL de la table au point, ou nil.
+Elle peut être séparée de la table par d'autres lignes #+ (légende…)."
+  (save-excursion
+    (goto-char (org-table-begin))
+    (let ((trouvee nil))
+      (while (and (not trouvee)
+                  (zerop (forward-line -1))
+                  (looking-at-p "[ \t]*#\\+"))
+        (when (looking-at-p metal-org-table--marque-re)
+          (setq trouvee (point))))
+      trouvee)))
+
+(defun metal-org-table--filets-origine (marque)
+  "Lire la liste :filets de la ligne située à MARQUE."
+  (save-excursion
+    (goto-char marque)
+    (when (re-search-forward ":filets \\([0-9,]+\\)" (line-end-position) t)
+      (mapcar #'string-to-number (split-string (match-string 1) "," t)))))
+
+(defun metal-org-table--ecrire (rangees filets largeurs)
+  "Remplacer la table au point par RANGEES, avec un filet après chaque FILETS.
+Si LARGEURS est non-nil, répartir les cellules sur plusieurs lignes et
+séparer toutes les rangées ; la ligne #+ATTR_METAL est tenue à jour."
+  (let* ((marque (metal-org-table--marque))
+         (debut (copy-marker (org-table-begin)))
+         (fin (copy-marker (org-table-end)))
+         (marge (save-excursion (goto-char debut)
+                                (buffer-substring-no-properties
+                                 (point) (progn (skip-chars-forward " \t")
+                                                (point)))))
+         (n (length rangees))
+         (i 0)
+         (filet (concat marge "|-\n"))
+         (texte
+          (with-temp-buffer
+            (when (memq 0 filets) (insert filet))
+            (dolist (rangee rangees)
+              (setq i (1+ i))
+              (let* ((cellules (if largeurs
+                                   (cl-mapcar #'metal-org-table--decouper
+                                              rangee largeurs)
+                                 (mapcar #'list rangee))))
+                (dotimes (k (apply #'max (mapcar #'length cellules)))
+                  (insert marge "| "
+                          (mapconcat (lambda (c) (or (nth k c) ""))
+                                     cellules " | ")
+                          " |\n")))
+              (when (or (memq i filets) (and largeurs (< i n)))
+                (insert filet)))
+            (buffer-string))))
+    (when marque
+      (save-excursion
+        (goto-char marque)
+        (delete-region (point) (line-beginning-position 2))))
+    (goto-char debut)
+    (delete-region debut fin)
+    (when largeurs
+      (insert marge "#+ATTR_METAL: :ajuste t"
+              (if filets
+                  (concat " :filets " (mapconcat #'number-to-string filets ","))
+                "")
+              "\n"))
+    (save-excursion (insert texte))
+    (org-table-align)
+    (set-marker debut nil)
+    (set-marker fin nil)))
+
+(defun metal-org-table--verifier ()
+  "Signaler une erreur si la table au point ne peut pas être ajustée."
+  (unless (and (derived-mode-p 'org-mode) (org-at-table-p))
+    (user-error "Placez le curseur dans une table Org"))
+  (when (save-excursion
+          (goto-char (org-table-end))
+          (looking-at-p "[ \t]*#\\+TBLFM:"))
+    (user-error "Table avec formules (#+TBLFM) : l'ajuster fausserait les calculs")))
+
+(defun metal-org-table--largeur-disponible (ncols)
+  "Largeur que peuvent occuper les cellules d'une table de NCOLS colonnes."
+  (save-excursion
+    (goto-char (org-table-begin))
+    (let ((prefixe (get-text-property (point) 'line-prefix)))
+      (- (window-max-chars-per-line)
+         1                              ; garder une colonne libre à droite
+         (current-indentation)
+         (if (stringp prefixe) (string-width prefixe) 0) ; org-indent-mode
+         (1+ (* 3 ncols))))))           ; « | » et espaces
+
+(defun metal-org-table-ajuster (&optional par-blocs)
+  "Ajuster la table Org au point à la largeur de la fenêtre.
+Les cellules trop longues sont réparties sur plusieurs lignes, sans
+couper les mots ni les liens ; le gras, l'italique, le souligné et le
+barré sont conservés d'une ligne à l'autre. Relancer la
+commande après un changement de fenêtre recalcule la répartition ; si
+la table tient au complet, elle retrouve une ligne par rangée.
+
+Avec un argument PAR-BLOCS (\\[universal-argument]), considérer que la
+table est déjà répartie : les lignes entre deux filets forment une seule
+rangée. Utile pour une table produite par `metal-liste-a-table-sep'."
+  (interactive "P")
+  (metal-org-table--verifier)
+  (let* ((marque (metal-org-table--marque))
+         (table (metal-org-table--lire (if marque 'ajustee par-blocs)))
+         (rangees (car table))
+         (filets (if marque
+                     (metal-org-table--filets-origine marque)
+                   (cdr table))))
+    (unless (and rangees (car rangees))
+      (user-error "Table vide"))
+    (let* ((disponible (metal-org-table--largeur-disponible
+                        (length (car rangees))))
+           (naturelle (apply #'+ (metal-org-table--largeurs
+                                  rangees most-positive-fixnum))))
+      (if (<= naturelle disponible)
+          (progn
+            (metal-org-table--ecrire rangees filets nil)
+            (message "La table tient dans la fenêtre"))
+        (let ((largeurs (metal-org-table--largeurs rangees disponible)))
+          (metal-org-table--ecrire rangees filets largeurs)
+          (if (> (apply #'+ largeurs) disponible)
+              (message "Table réduite au minimum, mais encore trop large : trop de colonnes ou mots trop longs")
+            (message "Table ajustée à la fenêtre (C-c L pour rétablir)")))))))
+
+(defun metal-org-table-retablir ()
+  "Rétablir une ligne par rangée dans une table ajustée.
+À utiliser avant de trier la table ou de l'exporter."
+  (interactive)
+  (metal-org-table--verifier)
+  (let ((marque (metal-org-table--marque)))
+    (unless marque
+      (user-error "Cette table n'a pas été ajustée"))
+    (metal-org-table--ecrire (car (metal-org-table--lire 'ajustee))
+                             (metal-org-table--filets-origine marque)
+                             nil)
+    (message "Table rétablie")))
+
+(with-eval-after-load 'org
+  (define-key org-mode-map (kbd "C-c l") #'metal-org-table-ajuster)
+  (define-key org-mode-map (kbd "C-c L") #'metal-org-table-retablir))
+
 ;; ============================================================
 ;;  8. HEADER-LINE / TOOLBAR ORG
 ;; ============================================================
@@ -714,9 +1053,13 @@ bascule vers la barre du secrétaire (qui remplace alors les boutons Org)."
        (:char "</>" :color "#8e44ad"
               :tooltip "Code inline" :command code)
        (:sep)
-       (:emoji "📄" :tooltip "Produire le PDF" :command my/org-compile)
-       (:emoji "🔎" :tooltip "Extraire (gras / italique / souligné / barré)"
-               :command my-header-line-menu)
+       (:char "PDF" :color "#c0392b" :scale 0.9
+              :tooltip "Produire le PDF" :command my/org-compile)
+       ;; Un mot plutôt qu'une loupe : le chevron ▾ (:menu t) signale
+       ;; que le bouton ouvre une liste de choix.
+       (:char "Extraire" :color "black" :scale 0.9 :menu t
+              :tooltip "Extraire (gras / italique / souligné / barré)"
+              :command my-header-line-menu)
        (:sep)
        (:emoji "📖" :tooltip "Wiktionnaire" :command search-wiktionary)
        (:emoji "🌐" :tooltip "Wikipédia" :command search-wikipedia)

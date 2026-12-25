@@ -1,6 +1,8 @@
 ---
 title: "Titre"
 subtitle: "Sous-titre"
+author: "{{auteur}}"
+date: today
 lang: fr
 
 filters:
