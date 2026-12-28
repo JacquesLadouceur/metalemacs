@@ -538,18 +538,61 @@ Increments de 10 (1pt)."
     (setq metal-frame-px-height (frame-text-height frame))
     (setq metal-frame-fullscreen fs)))
 
+;; Taille « normale » du frame quand il s'ouvre en plein écran : c'est la
+;; taille à laquelle ramène un double-clic dans la barre de titre.
+(defconst metal-frame-ratio-restaure (/ 2.0 3)
+  "Fraction de l'écran occupée par le frame quand il quitte le plein écran.")
+
+(defun metal-frame--reduire (frame)
+  "Ramène FRAME aux deux tiers de son écran, centré."
+  (let* ((ecran (frame-monitor-geometry frame))
+         (zone  (frame-monitor-workarea frame))
+         (largeur (round (* metal-frame-ratio-restaure (nth 2 ecran))))
+         (hauteur (round (* metal-frame-ratio-restaure (nth 3 ecran))))
+         ;; `set-frame-size' règle la zone de texte : retirer les bordures,
+         ;; la barre de titre, etc.
+         (bord-l (- (frame-outer-width frame) (frame-text-width frame)))
+         (bord-h (- (frame-outer-height frame) (frame-text-height frame))))
+    (set-frame-size frame (- largeur bord-l) (- hauteur bord-h) t)
+    ;; Forme (+ N) : N peut être négatif sur un deuxième écran
+    (modify-frame-parameters
+     frame
+     `((left . (+ ,(+ (nth 0 zone) (/ (- (nth 2 zone) largeur) 2))))
+       (top  . (+ ,(+ (nth 1 zone) (/ (- (nth 3 zone) hauteur) 2))))))))
+
+(defun metal-frame--geom-pleine-p (frame)
+  "Non-nil si la taille sauvegardée couvre presque tout l'écran de FRAME."
+  (let ((zone (frame-monitor-workarea frame)))
+    (and (numberp metal-frame-px-width)
+         (numberp metal-frame-px-height)
+         (>= metal-frame-px-width  (* 0.9 (nth 2 zone)))
+         (>= metal-frame-px-height (* 0.9 (nth 3 zone))))))
+
+(defun metal-frame--agrandir (frame etat)
+  "Met FRAME dans l'état plein écran ETAT, s'il existe encore."
+  (when (frame-live-p frame)
+    (set-frame-parameter frame 'fullscreen etat)))
+
 (defun metal-frame-appliquer-geom (&optional frame)
-  "Applique la geometrie sauvegardee au FRAME (si disponible)."
+  "Applique la geometrie sauvegardee au FRAME (si disponible).
+Si le frame etait en plein ecran, il est d'abord reduit aux deux tiers de
+l'ecran, puis agrandi : Emacs retient ainsi cette taille reduite, et un
+double-clic dans la barre de titre y ramene."
   (let ((frame (or frame (selected-frame))))
-    ;; Position d abord
-    (when (and (numberp metal-frame-left) (numberp metal-frame-top))
-      (set-frame-position frame metal-frame-left metal-frame-top))
-    ;; Taille en pixels (3e argument t = pixels)
-    (when (and (numberp metal-frame-px-width) (numberp metal-frame-px-height))
-      (set-frame-size frame metal-frame-px-width metal-frame-px-height t))
-    ;; Fullscreen a la fin
-    (when metal-frame-fullscreen
-      (set-frame-parameter frame 'fullscreen metal-frame-fullscreen))))
+    (when (frame-live-p frame)
+      (if (or metal-frame-fullscreen (metal-frame--geom-pleine-p frame))
+          (progn
+            (metal-frame--reduire frame)
+            ;; Laisser le système terminer la réduction avant d'agrandir,
+            ;; sinon il retient une mauvaise taille (constaté sous Linux).
+            (run-at-time 0.3 nil #'metal-frame--agrandir frame
+                         (or metal-frame-fullscreen 'maximized)))
+        ;; Position d abord
+        (when (and (numberp metal-frame-left) (numberp metal-frame-top))
+          (set-frame-position frame metal-frame-left metal-frame-top))
+        ;; Taille en pixels (3e argument t = pixels)
+        (when (and (numberp metal-frame-px-width) (numberp metal-frame-px-height))
+          (set-frame-size frame metal-frame-px-width metal-frame-px-height t))))))
 
 (defun metal-prefs-load ()
   "Charge les preferences sauvegardees."
@@ -2110,6 +2153,84 @@ Un entier positif ajoute de l'espace vertical entre les lignes."
     (when (derived-mode-p 'treemacs-mode)
       (metal-treemacs--appliquer-line-spacing))))
 
+
+
+;; ------------------------------------------------------------
+;; Largeur de Treemacs proportionnelle à celle du frame
+;; ------------------------------------------------------------
+;; Quand le frame change de taille (double-clic dans la barre de titre,
+;; bouton vert, bord glissé), Treemacs garde la même fraction de la largeur.
+;; Si l'utilisateur déplace lui-même le séparateur, la nouvelle fraction est
+;; retenue.
+
+(defvar metal-treemacs--fraction nil
+  "Fraction de la largeur du frame occupée par Treemacs.")
+(defvar metal-treemacs--largeur-frame nil
+  "Largeur du frame (en colonnes) au dernier ajustement.")
+(defvar metal-treemacs--minuterie-ajuster nil
+  "Minuterie de l'ajustement en attente.")
+
+(defconst metal-treemacs-largeur-min 18
+  "Largeur minimale de Treemacs (en colonnes) après un ajustement.")
+
+(defun metal-treemacs--fenetre (frame)
+  "Retourne la fenêtre Treemacs de FRAME, ou nil."
+  (seq-find (lambda (w)
+              (eq (buffer-local-value 'major-mode (window-buffer w))
+                  'treemacs-mode))
+            (window-list frame 'no-minibuffer)))
+
+(defun metal-treemacs--fixer-largeur (fenetre largeur)
+  "Donne à FENETRE la largeur LARGEUR (en colonnes), même verrouillée."
+  (let ((delta (- (max largeur metal-treemacs-largeur-min)
+                  (window-width fenetre))))
+    (unless (zerop delta)
+      (window-preserve-size fenetre t nil)
+      (ignore-errors (window-resize fenetre delta t t))
+      (window-preserve-size fenetre t t))))
+
+(defun metal-treemacs--ajuster (frame)
+  "Ajuste la largeur de Treemacs à celle de FRAME."
+  (setq metal-treemacs--minuterie-ajuster nil)
+  (when-let* ((_ (frame-live-p frame))
+              (fen (metal-treemacs--fenetre frame)))
+    (let* ((largeur-frame (frame-width frame))
+           (largeur (window-width fen))
+           (prevue (and metal-treemacs--fraction
+                        (max metal-treemacs-largeur-min
+                             (round (* metal-treemacs--fraction
+                                       largeur-frame))))))
+      (cond
+       ;; Déjà à la bonne largeur
+       ((eql largeur prevue))
+       ;; Le frame a changé de largeur : suivre
+       ((and prevue (/= largeur-frame metal-treemacs--largeur-frame))
+        (metal-treemacs--fixer-largeur fen prevue))
+       ;; Seul Treemacs a changé : retenir la nouvelle fraction
+       (t (setq metal-treemacs--fraction
+                (/ (float largeur) largeur-frame))))
+      (setq metal-treemacs--largeur-frame largeur-frame))))
+
+(defun metal-treemacs--demander-ajustement (frame)
+  "Ajuste Treemacs dans FRAME dès que les changements de taille sont finis."
+  (when (metal-treemacs--fenetre frame)
+    (when (timerp metal-treemacs--minuterie-ajuster)
+      (cancel-timer metal-treemacs--minuterie-ajuster))
+    (setq metal-treemacs--minuterie-ajuster
+          (run-at-time 0.1 nil #'metal-treemacs--ajuster frame))))
+
+(defun metal-treemacs--activer-ajustement ()
+  "Active l'ajustement, en partant de la largeur sauvegardée."
+  (when-let* ((fen (metal-treemacs--fenetre (selected-frame))))
+    (when (bound-and-true-p metal-treemacs-width)
+      (metal-treemacs--fixer-largeur fen metal-treemacs-width))
+    (metal-treemacs--ajuster (selected-frame)))
+  (add-hook 'window-size-change-functions
+            #'metal-treemacs--demander-ajustement))
+
+;; Seulement quand le démarrage est fini : pendant celui-ci, le frame change
+;; plusieurs fois de taille et la largeur sauvegardée serait faussée.
+(run-with-idle-timer 2 nil #'metal-treemacs--activer-ajustement)
 
 
 ;;; Intégration de metal-secretaire dans MetalEmacs -*- lexical-binding: t; -*-

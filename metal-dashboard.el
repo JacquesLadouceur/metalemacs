@@ -1339,6 +1339,11 @@ n'est jamais posée si le dossier contient déjà un .qmd."
 (defvar metal-dashboard--mono nil
   "Famille monospace utilisée dans le tableau de bord (calculée au rendu).")
 
+(defcustom metal-dashboard-marge 2
+  "Marge gauche et droite du tableau de bord (en colonnes)."
+  :type 'integer
+  :group 'metal-apparence)
+
 (defun metal-dashboard--aller (colonne)
   "Retourner un espace qui aligne la suite à COLONNE."
   (propertize " " 'display `(space :align-to ,colonne)))
@@ -1681,7 +1686,7 @@ Repli sur la sélection au minitampon si metal-dired n'est pas chargé."
           (global-hl-line-unhighlight))
         (setq-local global-hl-line-mode nil)
         (let* ((fenetre (or (get-buffer-window buf) (selected-window)))
-               (marge 6)
+               (marge metal-dashboard-marge)
                (largeur (max 72 (- (window-width fenetre) (* 2 marge) 2)))
                recents)
           (setq-local line-prefix `(space :width ,marge))
@@ -1774,7 +1779,7 @@ SPEC est une plist :
         (global-hl-line-unhighlight))
       (setq-local global-hl-line-mode nil)
       (let* ((fenetre (or win (selected-window)))
-             (marge 6)
+             (marge metal-dashboard-marge)
              (largeur (max 44 (- (window-width fenetre) (* 2 marge) 2)))
              (droite (+ marge largeur))
              (x-nom (+ marge 6))
