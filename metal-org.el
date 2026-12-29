@@ -669,6 +669,254 @@ buffer d'extraction comme `*ITALIQUES*`), la fonction y active
       (save-excursion (goto-char beg) (org-table-align)))))
 
 ;; ------------------------------------------------------------
+;;  Créer une table : `metal-org-table-creer' (bouton de la barre)
+;; ------------------------------------------------------------
+;;
+;; Avec une sélection, chaque ligne devient une rangée, découpée selon un
+;; séparateur ; sans sélection, on insère une table vide.  Les rangées
+;; restent sur une seule ligne : `metal-org-table-ajuster' les répartit
+;; ensuite au besoin.
+
+(defun metal-org-table--deviner-separateur (lignes)
+  "Séparateur présent dans toutes les LIGNES, ou nil."
+  (seq-find (lambda (sep)
+              (seq-every-p (lambda (l) (string-search sep l)) lignes))
+            '("\t" ";" "|" ",")))
+
+(defun metal-org-table--lire-separateur (lignes)
+  "Demander le séparateur de colonnes, en proposant celui des LIGNES."
+  (let* ((defaut (metal-org-table--deviner-separateur lignes))
+         (saisie (read-string
+                  (if defaut
+                      (format "Séparateur de colonnes (défaut : %s) : "
+                              (if (string= defaut "\t") "tabulation" defaut))
+                    "Séparateur de colonnes (\\t pour une tabulation) : ")
+                  nil nil defaut)))
+    (cond ((string-empty-p saisie) (user-error "Aucun séparateur indiqué"))
+          ((member (downcase saisie) '("\\t" "tab" "tabulation")) "\t")
+          (t saisie))))
+
+(defun metal-org-table--decouper-ligne (ligne sep)
+  "Découper LIGNE en cellules selon SEP (une espace vaut une suite d'espaces)."
+  (let ((ligne (string-trim ligne "[ \r]+" "[ \r]+")))
+    (when (string= sep "|")
+      ;; Barres extérieures éventuelles : « | a | b | »
+      (setq ligne (string-remove-suffix "|" (string-remove-prefix "|" ligne))))
+    (mapcar (lambda (cellule)
+              ;; Une barre dans une cellule couperait la colonne en deux
+              (string-replace "|" "\\vert{}" (string-trim cellule)))
+            (split-string ligne
+                          (if (string= sep " ") " +" (regexp-quote sep))))))
+
+(defun metal-org-table--inserer (rangees &optional filet)
+  "Insérer au point une table faite des RANGEES (listes de cellules).
+Avec FILET, placer un filet sous la première.  Le point finit dans la
+première cellule."
+  (let ((debut (point-marker))
+        (ncols (apply #'max (mapcar #'length rangees))))
+    ;; Ne pas fusionner avec une table voisine
+    (when (save-excursion
+            (and (zerop (forward-line -1)) (looking-at-p "[ \t]*|")))
+      (insert "\n")
+      (set-marker debut (point)))
+    (dolist (rangee rangees)
+      (insert "| "
+              (string-join (append rangee
+                                   (make-list (- ncols (length rangee)) ""))
+                           " | ")
+              " |\n")
+      (when filet
+        (insert "|" (string-join (make-list ncols "---") "+") "|\n")
+        (setq filet nil)))
+    (when (looking-at-p "[ \t]*|")
+      (insert "\n"))
+    (goto-char debut)
+    (org-table-align)
+    (goto-char debut)
+    (forward-char 2)
+    (set-marker debut nil)))
+
+(defun metal-org-table--depuis-region (beg end)
+  "Convertir en table les lignes comprises entre BEG et END."
+  (let* ((beg (save-excursion (goto-char beg) (line-beginning-position)))
+         (end (save-excursion
+                (goto-char end)
+                (if (and (bolp) (> end beg)) (1- end) (line-end-position))))
+         (lignes (seq-remove #'string-blank-p
+                             (split-string (buffer-substring beg end) "\n"))))
+    (unless lignes
+      (user-error "La sélection est vide"))
+    (when (save-excursion
+            (goto-char beg)
+            (re-search-forward org-table-line-regexp end t))
+      (user-error "La sélection contient déjà une table"))
+    (let ((sep (metal-org-table--lire-separateur lignes)))
+      (unless (seq-some (lambda (l) (string-search sep l)) lignes)
+        (user-error "Séparateur « %s » absent de la sélection" sep))
+      (let ((rangees (mapcar (lambda (l) (metal-org-table--decouper-ligne l sep))
+                             lignes)))
+        (deactivate-mark)
+        (atomic-change-group
+          (goto-char beg)
+          (delete-region beg (min (1+ end) (point-max)))
+          (metal-org-table--inserer rangees))
+        (message "Table créée : %d rangées, %d colonnes"
+                 (length rangees) (apply #'max (mapcar #'length rangees)))))))
+
+(defun metal-org-table--vide (ncols)
+  "Insérer une table vide de NCOLS colonnes : un en-tête et une rangée.
+Si la ligne courante contient du texte, la table est placée dessous."
+  (unless (and (integerp ncols) (<= 1 ncols 50))
+    (user-error "Indiquez un nombre de colonnes entre 1 et 50"))
+  (when (org-at-heading-p)
+    (org-fold-show-entry))
+  (atomic-change-group
+    (if (save-excursion (beginning-of-line) (looking-at-p "[ \t]*$"))
+        (delete-region (line-beginning-position)
+                       (min (1+ (line-end-position)) (point-max)))
+      (unless (zerop (forward-line 1))
+        (goto-char (point-max)))
+      (unless (bolp) (insert "\n")))
+    (metal-org-table--inserer
+     (list (make-list ncols "") (make-list ncols "")) t))
+  (message "Tab : cellule suivante (ajoute une rangée à la fin)"))
+
+(defun metal-org-table-creer (&optional event)
+  "Créer une table Org.
+Si du texte est sélectionné, demander le séparateur de colonnes : chaque
+ligne de la sélection devient une rangée.  Sinon, demander le nombre de
+colonnes et insérer une table vide.  EVENT est le clic sur le bouton,
+s'il y a lieu."
+  (interactive (list last-nonmenu-event))
+  (metal-org--selectionner-fenetre-cliquee event)
+  (unless (derived-mode-p 'org-mode)
+    (user-error "Cette commande s'utilise dans un fichier Org"))
+  (cond ((use-region-p)
+         (metal-org-table--depuis-region (region-beginning) (region-end)))
+        ((org-at-table-p)
+         (user-error "Le curseur est déjà dans une table"))
+        (t (metal-org-table--vide (read-number "Nombre de colonnes : " 3)))))
+
+;; ------------------------------------------------------------
+;;  Aligner les colonnes : F6, et automatiquement pendant la frappe
+;; ------------------------------------------------------------
+;;
+;; Org n'aligne une table qu'avec Tab, Entrée ou C-c C-c.  Ici, elle est
+;; aussi réalignée après une courte pause dans la frappe, sans déplacer
+;; le curseur dans le texte de la cellule.
+
+(defcustom metal-org-table-alignement-auto t
+  "Si non nil, réaligner la table au point après une pause dans la frappe."
+  :type 'boolean
+  :group 'metal-org)
+
+(defcustom metal-org-table-alignement-delai 0.4
+  "Pause, en secondes, avant le réalignement automatique d'une table."
+  :type 'number
+  :group 'metal-org)
+
+(defconst metal-org-table--alignement-max 30000
+  "Taille (en caractères) au-delà de laquelle une table n'est plus
+réalignée pendant la frappe, pour ne pas ralentir la saisie.")
+
+;; Défini par term/ns-win (macOS seulement)
+(defvar ns-working-overlay)
+
+(defvar metal-org-table--minuterie nil
+  "Minuterie du réalignement en attente.")
+
+(defvar-local metal-org-table--tick nil
+  "État du texte (`buffer-chars-modified-tick') à la dernière commande.")
+
+(defun metal-org-table--dans-cellule-p ()
+  "Non-nil si le point est dans une cellule d'une rangée complète.
+Une rangée en cours de frappe, sans barre finale, ne compte pas."
+  (and (org-at-table-p)
+       (not (org-at-table-hline-p))
+       (string-search "|" (buffer-substring-no-properties
+                           (line-beginning-position) (point)))
+       (looking-at-p ".*|[ \t]*$")))
+
+(defun metal-org-table--aligner-sur-place ()
+  "Aligner la table au point en gardant le curseur au même endroit du texte."
+  (if (not (metal-org-table--dans-cellule-p))
+      (org-table-align)
+    (let* ((colonne (org-table-current-column))
+           (ligne (count-lines (org-table-begin) (line-beginning-position)))
+           ;; Caractères de la cellule situés avant le curseur
+           (decalage (length (string-trim-left
+                              (buffer-substring-no-properties
+                               (save-excursion (search-backward "|") (1+ (point)))
+                               (point))))))
+      (org-table-align)
+      (goto-char (org-table-begin))
+      (forward-line ligne)
+      (search-forward "|" (line-end-position) t colonne)
+      (let* ((debut (point))
+             (fin (save-excursion
+                    (if (search-forward "|" (line-end-position) t)
+                        (1- (point))
+                      (line-end-position))))
+             (texte (progn (skip-chars-forward " " fin) (point))))
+        (goto-char (if (= texte fin)
+                       (min fin (1+ debut)) ; cellule vide
+                     (min fin (+ texte decalage))))))))
+
+(defun metal-org-table-aligner ()
+  "Aligner les colonnes de la table Org au point."
+  (interactive)
+  (unless (org-at-table-p)
+    (user-error "Placez le curseur dans une table Org"))
+  (metal-org-table--aligner-sur-place))
+
+(defun metal-org-table--aligner-auto (tampon)
+  "Réaligner la table au point si TAMPON est toujours le tampon courant."
+  (setq metal-org-table--minuterie nil)
+  (when (and (buffer-live-p tampon)
+             (eq tampon (window-buffer (selected-window))))
+    (with-current-buffer tampon
+      (when (and metal-org-table-alignement-auto
+                 (not buffer-read-only)
+                 (not (use-region-p))
+                 ;; Accent en cours de composition (macOS)
+                 (not (and (boundp 'ns-working-overlay)
+                           (overlayp ns-working-overlay)
+                           (overlay-buffer ns-working-overlay)))
+                 (metal-org-table--dans-cellule-p)
+                 (< (- (org-table-end) (org-table-begin))
+                    metal-org-table--alignement-max))
+        (metal-org-table--aligner-sur-place)
+        (setq metal-org-table--tick (buffer-chars-modified-tick))))))
+
+(defun metal-org-table--apres-commande ()
+  "Planifier le réalignement si la dernière commande a modifié une table."
+  (let ((tick (buffer-chars-modified-tick)))
+    (unless (eql tick metal-org-table--tick)
+      (setq metal-org-table--tick tick)
+      (when (timerp metal-org-table--minuterie)
+        (cancel-timer metal-org-table--minuterie)
+        (setq metal-org-table--minuterie nil))
+      (when (and metal-org-table-alignement-auto
+                 ;; Réaligner après une annulation la contrarierait
+                 (not (memq this-command '(undo undo-only undo-redo
+                                           undo-tree-undo undo-tree-redo)))
+                 (org-at-table-p))
+        (setq metal-org-table--minuterie
+              (run-with-idle-timer metal-org-table-alignement-delai nil
+                                   #'metal-org-table--aligner-auto
+                                   (current-buffer)))))))
+
+(defun metal-org-table--activer-alignement ()
+  "Activer l'alignement automatique des tables dans le tampon courant."
+  (setq metal-org-table--tick (buffer-chars-modified-tick))
+  (add-hook 'post-command-hook #'metal-org-table--apres-commande nil t))
+
+(add-hook 'org-mode-hook #'metal-org-table--activer-alignement)
+
+(with-eval-after-load 'org
+  (define-key org-mode-map (kbd "<f6>") #'metal-org-table-aligner))
+
+;; ------------------------------------------------------------
 ;;  Ajuster une table Org à la largeur de la fenêtre
 ;; ------------------------------------------------------------
 ;;
@@ -1051,6 +1299,18 @@ rangée. Utile pour une table produite par `metal-liste-a-table-sep'."
       (when (window-live-p fenetre)
         (select-window fenetre)))))
 
+(defconst metal-org-icone-creer-table
+  (concat
+   "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'>"
+   "<rect x='3' y='5' width='30' height='24' rx='2.5' fill='#E1E8ED'"
+   " stroke='#66757F' stroke-width='2'/>"
+   "<path d='M4 13H32M13 6V28M23 6V28M4 21H32' fill='none'"
+   " stroke='#66757F' stroke-width='1.8'/>"
+   "<circle cx='27' cy='26' r='8.5' fill='#3E9B4F'/>"
+   "<path d='M27 21.5V30.5M22.5 26H31.5' fill='none' stroke='#FFFFFF'"
+   " stroke-width='2.8' stroke-linecap='round'/></svg>")
+  "Pictogramme « créer une table ».")
+
 (defconst metal-org-icone-ajuster-table
   (concat
    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'>"
@@ -1125,6 +1385,9 @@ bascule vers la barre du secrétaire (qui remplace alors les boutons Org)."
                            "Retour à la ligne : activé (cliquer pour désactiver)"
                          "Retour à la ligne : désactivé (cliquer pour activer)")
              :command metal-org-basculer-retour-ligne)
+       (:svg ,metal-org-icone-creer-table :repli "▦"
+             :tooltip "Créer une table (à partir de la sélection, sinon vide)"
+             :command metal-org-table-creer)
        (:svg ,metal-org-icone-ajuster-table :repli "↔"
              :tooltip "Ajuster la table à la fenêtre (C-c l) — rétablir : C-c L"
              :command metal-org-table-ajuster-bouton)
