@@ -1408,6 +1408,295 @@ bascule vers la barre du secrétaire (qui remplace alors les boutons Org)."
 (add-hook 'org-mode-hook #'metal-org-header-line)
 
 ;; ============================================================
+;;  8 bis. AIDE-MÉMOIRE (METAL.org)
+;; ============================================================
+;;
+;; Le bouton METAL du tableau de bord affiche METAL.org en lecture seule,
+;; mis en page : touches en relief, barres des tables masquées, titres
+;; cliquables.  Tout passe par des overlays : le fichier n'est pas modifié
+;; et reste un fichier Org ordinaire (touche « e » pour l'éditer).
+;; Conventions du fichier : tables à deux colonnes, touches puis action ;
+;; « / » sépare deux raccourcis dans une même cellule ; sous un titre
+;; « Vocabulaire… », la première colonne contient des mots, pas des touches.
+
+(declare-function metal-apparence-couleur "metal-apparence")
+
+(defcustom metal-aide-memoire-fichier
+  (expand-file-name "METAL.org" user-emacs-directory)
+  "Fichier Org de l'aide-mémoire de MetalEmacs."
+  :type 'file
+  :group 'metal-org)
+
+(defvar-local metal-aide-memoire--remappages nil
+  "Remappages de faces posés par `metal-aide-memoire-mode'.")
+
+(defconst metal-aide-memoire--fleches
+  '(("<left>" . "←") ("<right>" . "→") ("<up>" . "↑") ("<down>" . "↓"))
+  "Affichage des touches fléchées.")
+
+(defun metal-aide-memoire--couleur (nom repli-clair repli-sombre)
+  "Couleur NOM du thème, sinon REPLI-CLAIR ou REPLI-SOMBRE."
+  (let ((repli (if (if (fboundp 'metal-apparence-sombre-p)
+                       (metal-apparence-sombre-p)
+                     (eq (frame-parameter nil 'background-mode) 'dark))
+                   repli-sombre repli-clair)))
+    (if (fboundp 'metal-apparence-couleur)
+        (metal-apparence-couleur nom repli)
+      repli)))
+
+(defun metal-aide-memoire--overlay (debut fin &rest proprietes)
+  "Poser entre DEBUT et FIN un overlay portant PROPRIETES."
+  (let ((ov (make-overlay debut fin)))
+    (overlay-put ov 'metal-aide-memoire t)
+    (overlay-put ov 'evaporate t)
+    (while proprietes
+      (overlay-put ov (pop proprietes) (pop proprietes)))
+    ov))
+
+(defun metal-aide-memoire--decorer-touches (debut fin face)
+  "Mettre en relief, avec FACE, les raccourcis situés entre DEBUT et FIN."
+  (save-excursion
+    (goto-char debut)
+    (while (< (point) fin)
+      (let* ((d (point))
+             (sep (save-excursion (search-forward " / " fin t)))
+             (f (if sep (- sep 3) fin))
+             (brut (buffer-substring-no-properties d f))
+             (texte (seq-reduce (lambda (s x) (string-replace (car x) (cdr x) s))
+                                metal-aide-memoire--fleches brut)))
+        (metal-aide-memoire--overlay
+         d f 'display (propertize (concat " " texte " ") 'face face))
+        (when sep
+          (metal-aide-memoire--overlay f sep 'display "  "))
+        (goto-char (or sep fin))))))
+
+(defun metal-aide-memoire--decorer-table (face)
+  "Mettre en page la table au point ; FACE est celle des touches."
+  (let ((debut (point)) (largeur 0) rangees)
+    (while (looking-at "[ \t]*| *\\(.*?\\) *| *\\(.*?\\)\\( *|[ \t]*\\)$")
+      (setq largeur (max largeur (- (match-end 1) (match-beginning 1))))
+      (push (list (line-beginning-position)
+                  (match-beginning 1) (match-end 1)
+                  (match-beginning 2) (match-end 2) (line-end-position))
+            rangees)
+      (forward-line 1))
+    ;; Table d'une autre forme (filet, trois colonnes…) : la laisser telle quelle
+    (if (null rangees)
+        (forward-line 1)
+      (let ((colonne (+ 6 (max 21 largeur))))
+        (pcase-dolist (`(,bol ,d1 ,f1 ,d2 ,f2 ,eol) rangees)
+          (metal-aide-memoire--overlay
+           bol eol 'wrap-prefix `(space :align-to ,colonne))
+          (metal-aide-memoire--overlay bol d1 'display '(space :width 2))
+          (metal-aide-memoire--decorer-touches d1 f1 face)
+          (metal-aide-memoire--overlay
+           f1 d2 'display `(space :align-to ,colonne))
+          (metal-aide-memoire--overlay f2 eol 'invisible t))))
+    (max debut (point))))
+
+(defun metal-aide-memoire--decorer ()
+  "Mettre en page l'aide-mémoire du tampon courant."
+  (remove-overlays nil nil 'metal-aide-memoire t)
+  (remove-overlays nil nil 'my/org-header t)
+  (let* ((fond (metal-aide-memoire--couleur 'bg-inactive "#e6e6e6" "#404040"))
+         ;; Un cadre de la couleur de la page, tracé vers l'intérieur,
+         ;; sépare les touches d'une ligne à l'autre.
+         (page (or (face-background 'default nil t) "white"))
+         (face-touche `(:inherit fixed-pitch :height 0.9 :background ,fond
+                        :box (:line-width (1 . -2) :color ,page)))
+         (face face-touche)
+         (carte (let ((m (make-sparse-keymap)))
+                  (define-key m [mouse-1] #'metal-aide-memoire-plier)
+                  m)))
+    (save-excursion
+      (save-restriction
+        (widen)
+        (goto-char (point-min))
+        ;; En-tête #+… : remplacé par le titre
+        (let ((titre (when (re-search-forward "^#\\+TITLE:[ \t]*\\(.+\\)$" nil t)
+                       (match-string-no-properties 1))))
+          (goto-char (point-min))
+          (when (and titre (re-search-forward "^\\*+ " nil t))
+            (metal-aide-memoire--overlay
+             (point-min) (line-beginning-position)
+             'display (concat "\n"
+                              (propertize titre 'face
+                                          `(:inherit variable-pitch
+                                            :height 1.8 :weight bold
+                                            :foreground
+                                            ,(face-foreground 'default nil t)))
+                              "\n\n"))))
+        (goto-char (point-min))
+        (while (not (eobp))
+          (cond
+           ((looking-at "\\*+ ")
+            (metal-aide-memoire--overlay (match-beginning 0) (match-end 0)
+                                         'invisible t)
+            (metal-aide-memoire--overlay
+             (match-end 0) (line-end-position)
+             'keymap carte 'mouse-face 'highlight 'pointer 'hand
+             'help-echo "Cliquer pour plier ou déplier")
+            ;; Sous « Vocabulaire… », la première colonne contient des mots
+            ;; et non des touches
+            (setq face (if (looking-at-p "\\*+ Vocabulaire")
+                           '(:inherit variable-pitch :weight bold)
+                         face-touche))
+            (forward-line 1))
+           ((looking-at "[ \t]*|")
+            (metal-aide-memoire--decorer-table face))
+           (t (forward-line 1))))))))
+
+(defun metal-aide-memoire-plier (&optional event)
+  "Plier ou déplier la section au point, ou celle du clic EVENT."
+  (interactive (list last-nonmenu-event))
+  (when (mouse-event-p event)
+    (metal-org--selectionner-fenetre-cliquee event)
+    (when-let* ((pos (posn-point (event-start event))))
+      (when (number-or-marker-p pos) (goto-char pos))))
+  (if (org-before-first-heading-p)
+      (metal-aide-memoire-plier-tout)
+    (org-back-to-heading t)
+    ;; Sous un titre déjà plié : agir sur ce titre
+    (while (and (org-invisible-p (point)) (org-up-heading-safe)))
+    (if (org-fold-folded-p (line-end-position))
+        (org-fold-show-subtree)
+      (org-fold-hide-subtree))))
+
+(defun metal-aide-memoire-plier-tout (&optional event)
+  "Ne montrer que les titres principaux, ou tout déplier.
+EVENT est le clic sur le bouton, s'il y a lieu."
+  (interactive (list last-nonmenu-event))
+  (metal-org--selectionner-fenetre-cliquee event)
+  (if (save-excursion
+        (goto-char (point-min))
+        (let (plie)
+          (while (and (not plie) (re-search-forward "^\\* " nil t))
+            (setq plie (org-fold-folded-p (line-end-position))))
+          plie))
+      (org-fold-show-all)
+    (org-overview))
+  (message nil))
+
+(defun metal-aide-memoire-fermer (&optional event)
+  "Fermer l'aide-mémoire.  EVENT est le clic, s'il y a lieu."
+  (interactive (list last-nonmenu-event))
+  (metal-org--selectionner-fenetre-cliquee event)
+  (quit-window))
+
+(defun metal-aide-memoire-modifier (&optional event)
+  "Quitter l'affichage mis en page pour modifier le fichier Org.
+EVENT est le clic, s'il y a lieu."
+  (interactive (list last-nonmenu-event))
+  (metal-org--selectionner-fenetre-cliquee event)
+  (metal-aide-memoire-mode -1)
+  (message "Modification de l'aide-mémoire ; le bouton METAL rétablit l'affichage"))
+
+(defun metal-aide-memoire--barre ()
+  "Barre d'outils de l'aide-mémoire."
+  (concat
+   "  "
+   (mapconcat
+    (lambda (x)
+      (metal-toolbar-button (propertize (nth 0 x) 'face 'variable-pitch)
+                            (nth 1 x) (nth 2 x)))
+    '(("Tout plier" "Titres seulement, ou tout (S-TAB)"
+       metal-aide-memoire-plier-tout)
+      ("Chercher" "Chercher dans l'aide-mémoire (C-s)"
+       metal-aide-memoire-chercher)
+      ("Modifier" "Modifier le fichier METAL.org (e)"
+       metal-aide-memoire-modifier)
+      ("Fermer" "Fermer (q)" metal-aide-memoire-fermer))
+    "    ")))
+
+(defun metal-aide-memoire-chercher (&optional event)
+  "Chercher dans l'aide-mémoire.  EVENT est le clic, s'il y a lieu."
+  (interactive (list last-nonmenu-event))
+  (metal-org--selectionner-fenetre-cliquee event)
+  (org-fold-show-all)
+  (call-interactively (if (fboundp 'consult-line) #'consult-line
+                        #'isearch-forward)))
+
+(defvar metal-aide-memoire-mode-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m (kbd "TAB") #'metal-aide-memoire-plier)
+    (define-key m (kbd "<tab>") #'metal-aide-memoire-plier)
+    (define-key m (kbd "RET") #'metal-aide-memoire-plier)
+    (define-key m [backtab] #'metal-aide-memoire-plier-tout)
+    (define-key m (kbd "C-s") #'metal-aide-memoire-chercher)
+    (define-key m (kbd "e") #'metal-aide-memoire-modifier)
+    (define-key m (kbd "q") #'metal-aide-memoire-fermer)
+    m)
+  "Touches de l'affichage de l'aide-mémoire.")
+
+(define-minor-mode metal-aide-memoire-mode
+  "Affichage en lecture seule, mis en page, de l'aide-mémoire METAL.org."
+  :lighter nil
+  :keymap metal-aide-memoire-mode-map
+  (mapc #'face-remap-remove-relative metal-aide-memoire--remappages)
+  (setq metal-aide-memoire--remappages nil)
+  (if metal-aide-memoire-mode
+      (let ((titre (metal-aide-memoire--couleur 'blue "#0031a9" "#79a8ff")))
+        (when (bound-and-true-p org-indent-mode) (org-indent-mode -1))
+        (setq metal-aide-memoire--remappages
+              (list (face-remap-add-relative 'default 'variable-pitch)
+                    (face-remap-add-relative
+                     'org-level-1 `(:inherit variable-pitch :height 1.3
+                                    :weight bold :foreground ,titre))
+                    (face-remap-add-relative
+                     'org-level-2 `(:inherit (shadow variable-pitch) :height 1.0
+                                    :weight bold
+                                    :foreground ,(face-foreground 'shadow nil t)))
+                    (face-remap-add-relative
+                     'header-line `(:background
+                                    ,(face-background 'default nil t)
+                                    :foreground ,titre))
+                    ;; Org met les tables en bleu et en chasse fixe
+                    (face-remap-add-relative
+                     'org-table `(:inherit variable-pitch
+                                  :foreground ,(face-foreground 'default nil t)))))
+        (setq-local buffer-read-only t
+                    line-prefix '(space :width 3)
+                    wrap-prefix '(space :width 3)
+                    line-spacing 0.35
+                    global-hl-line-mode nil
+                    header-line-format '(:eval (metal-aide-memoire--barre)))
+        (when (fboundp 'global-hl-line-unhighlight)
+          (global-hl-line-unhighlight))
+        (when (bound-and-true-p hl-line-mode) (hl-line-mode -1))
+        (metal-aide-memoire--decorer))
+    (remove-overlays nil nil 'metal-aide-memoire t)
+    (mapc #'kill-local-variable
+          '(line-prefix wrap-prefix global-hl-line-mode))
+    (setq buffer-read-only (and buffer-file-name
+                                (not (file-writable-p buffer-file-name))))
+    (setq-local line-spacing 0.3)
+    (when org-startup-indented (org-indent-mode 1))
+    (metal-org-header-line)))
+
+;; Suivre le passage du thème clair au thème sombre
+(defun metal-aide-memoire--suivre-theme ()
+  "Refaire la mise en page de l'aide-mémoire après un changement de thème."
+  (when-let* ((tampon (find-buffer-visiting metal-aide-memoire-fichier)))
+    (with-current-buffer tampon
+      (when metal-aide-memoire-mode (metal-aide-memoire-mode 1)))))
+(add-hook 'metal-apparence-apres-changement-hook
+          #'metal-aide-memoire--suivre-theme)
+
+;;;###autoload
+(defun metal-aide-memoire-ouvrir ()
+  "Afficher l'aide-mémoire de MetalEmacs (METAL.org), mis en page."
+  (interactive)
+  (unless (file-readable-p metal-aide-memoire-fichier)
+    (user-error "Aide-mémoire introuvable : %s" metal-aide-memoire-fichier))
+  ;; Après une mise à jour, relire le fichier sans poser de question
+  (when-let* ((tampon (find-buffer-visiting metal-aide-memoire-fichier)))
+    (with-current-buffer tampon
+      (unless (or (buffer-modified-p) (verify-visited-file-modtime))
+        (revert-buffer t t))))
+  (find-file metal-aide-memoire-fichier)
+  (metal-aide-memoire-mode 1))
+
+;; ============================================================
 ;;  9. DRAG & DROP DE LIENS WEB DANS UN FICHIER ORG
 ;; ============================================================
 
@@ -2082,7 +2371,9 @@ Opération :
                 (lambda (buf)
                   (when (buffer-live-p buf)
                     (with-current-buffer buf
-                      (my/org-hide-header))))
+                      ;; L'aide-mémoire a déjà son propre en-tête
+                      (unless (bound-and-true-p metal-aide-memoire-mode)
+                        (my/org-hide-header)))))
                 (current-buffer)))))
 
 ;; Raccourcis iCloud

@@ -32,15 +32,15 @@ Réglable à la volée par `M-x treemacs-resize-icons' (un conseil ci-après
 sauvegarde alors la nouvelle valeur).")
 
 ;;; ── Repli des dossiers à enfant unique ──────────────────────────────
-;; Treemacs regroupe sur une seule ligne les dossiers qui n'ont qu'un
-;; enfant (« 01 - LNG-Cours/LNG-3101-A2026 »).  L'indentation ainsi
-;; économisée laisse plus de place aux noms longs.  Ce mécanisme exige
+;; Treemacs peut regrouper sur une seule ligne les dossiers qui n'ont
+;; qu'un enfant (« 01 - LNG-Cours/LNG-3101-A2026 »).  Désactivé par
+;; défaut : chaque dossier a sa propre ligne.  Ce mécanisme exige
 ;; un interpréteur Python 3 : sans lui, Treemacs signale une erreur à
 ;; chaque rafraîchissement, d'où la désactivation automatique.
 
-(defvar metal-treemacs-collapse-dirs 3
+(defvar metal-treemacs-collapse-dirs 0
   "Profondeur maximale de repli des dossiers à enfant unique.
-0 désactive le repli.  Une valeur positive n'a d'effet que si un
+0 (défaut) désactive le repli.  Une valeur positive n'a d'effet que si un
 interpréteur Python 3 est trouvé par `metal-treemacs--python3'.")
 
 (defvar metal-treemacs-python-executable nil
@@ -970,6 +970,82 @@ Le nom est saisi dans le minibuffer, sans dialogue graphique."
           (make-directory new-dir t)
           (treemacs-refresh)
           (message "Dossier créé : %s" new-dir))))))
+
+;;; ═══════════════════════════════════════════════════════════════════
+;;; Recherche de fichiers et de dossiers (C-f)
+;;; ═══════════════════════════════════════════════════════════════════
+
+;; Équivalent de `consult-find', à partir du dossier sous le curseur.  La
+;; liste est dressée par Emacs et non par la commande « find » : cela
+;; fonctionne aussi sous Windows, et les accents des noms de fichiers de
+;; macOS (forme décomposée) correspondent à ceux qu'on tape.
+
+(defun metal-treemacs--lister (racine)
+  "Lister fichiers et dossiers sous RACINE, à toute profondeur.
+Les chemins sont relatifs à RACINE ; ceux des dossiers finissent par « / ».
+Les éléments cachés sont omis et les liens vers des dossiers ne sont pas
+suivis."
+  (let ((a-visiter (list "")) (completion-regexp-list nil) resultat)
+    (while a-visiter
+      (let* ((rel (pop a-visiter))
+             (dir (concat racine rel)))
+        (dolist (nom (ignore-errors (file-name-all-completions "" dir)))
+          (unless (string-prefix-p "." nom) ; cachés, « ./ » et « ../ »
+            (let ((chemin (concat rel nom)))
+              (push chemin resultat)
+              (when (and (string-suffix-p "/" nom)
+                         (not (file-symlink-p
+                               (directory-file-name (concat dir nom)))))
+                (push chemin a-visiter)))))))
+    (nreverse resultat)))
+
+(defun metal-treemacs--fenetre-principale ()
+  "Fenêtre d'édition la plus récente, hors Treemacs et consoles, ou nil."
+  (let (choix)
+    (dolist (w (window-list nil 'no-minibuffer))
+      (when (and (not (window-parameter w 'window-side))
+                 (not (window-dedicated-p w))
+                 (not (with-current-buffer (window-buffer w)
+                        (derived-mode-p 'treemacs-mode)))
+                 (or (null choix)
+                     (> (window-use-time w) (window-use-time choix))))
+        (setq choix w)))
+    choix))
+
+(defun metal-treemacs-chercher ()
+  "Chercher un fichier ou un dossier sous le dossier au curseur.
+La recherche porte sur tous les sous-dossiers.  Le fichier choisi s'ouvre
+dans la fenêtre d'édition ; un dossier s'ouvre dans Dired."
+  (interactive)
+  (let* ((racine (metal-treemacs--dossier-courant))
+         (nom (file-name-nondirectory (directory-file-name racine)))
+         (elements (progn
+                     (message "Lecture de « %s »… (C-g pour arrêter)" nom)
+                     (metal-treemacs--lister racine))))
+    (unless elements
+      (user-error "Le dossier « %s » est vide" nom))
+    (let* ((completion-ignore-case t)
+           ;; Trouver le texte n'importe où dans le chemin, pas seulement
+           ;; au début (le style `basic' cacherait les autres résultats)
+           (completion-category-overrides
+            '((metal-chemin (styles substring orderless))))
+           (choix (completing-read
+                   (format "Chercher dans « %s » : " nom)
+                   (lambda (texte pred action)
+                     (if (eq action 'metadata)
+                         '(metadata (category . metal-chemin))
+                       (complete-with-action action elements texte pred)))
+                   nil t)))
+      (unless (string-empty-p choix)
+        (let ((fenetre (metal-treemacs--fenetre-principale))
+              (fichier (expand-file-name choix racine)))
+          (if (null fenetre)
+              (find-file-other-window fichier)
+            (select-window fenetre)
+            (find-file fichier)))))))
+
+(with-eval-after-load 'treemacs
+  (define-key treemacs-mode-map (kbd "C-f") #'metal-treemacs-chercher))
 
 (with-eval-after-load 'treemacs
   (define-key treemacs-mode-map (kbd "n") nil)
