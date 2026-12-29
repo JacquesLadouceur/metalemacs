@@ -795,6 +795,36 @@ Aucun accès disque ni réseau : la reconnaissance se fait sur le chemin."
       (kbd "V") #'metal-treemacs-retirer-usb)))
 
 ;;; ═══════════════════════════════════════════════════════════════════
+;;; Menu contextuel de Treemacs (clic droit ou Ctrl-clic)
+;;; ═══════════════════════════════════════════════════════════════════
+
+;; `context-menu-mode' (activé dans init.el) a priorité sur les touches de
+;; Treemacs.  Depuis Emacs 31, il associe [mouse-3] à `ignore' : le menu de
+;; Treemacs, lancé par [mouse-3], ne s'ouvrait donc plus.  On remplace les
+;; touches de ce mode, dans les tampons Treemacs seulement.
+(defvar metal-treemacs-menu-contextuel-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map [down-mouse-3] #'ignore)
+    (define-key map [mouse-3] #'treemacs-rightclick-menu)
+    ;; Ctrl-clic : équivalent du clic droit sur Mac
+    (when (eq system-type 'darwin)
+      (define-key map [C-down-mouse-1] #'ignore)
+      (define-key map [C-mouse-1] #'treemacs-rightclick-menu))
+    map)
+  "Touches qui remplacent celles de `context-menu-mode' dans Treemacs.")
+
+(defun metal-treemacs--activer-menu-contextuel ()
+  "Redonne à Treemacs son propre menu contextuel dans le tampon courant."
+  (setq-local minor-mode-overriding-map-alist
+              (cons (cons 'context-menu-mode
+                          metal-treemacs-menu-contextuel-map)
+                    (assq-delete-all 'context-menu-mode
+                                     (copy-sequence
+                                      minor-mode-overriding-map-alist)))))
+
+(add-hook 'treemacs-mode-hook #'metal-treemacs--activer-menu-contextuel)
+
+;;; ═══════════════════════════════════════════════════════════════════
 ;;; Compression/Décompression ZIP dans Treemacs
 ;;; ═══════════════════════════════════════════════════════════════════
 

@@ -1033,6 +1033,63 @@ rangée. Utile pour une table produite par `metal-liste-a-table-sep'."
   (interactive)
   (find-file "~/.emacs.d/orgcard.pdf"))
 
+;; --- Retour à la ligne automatique ---
+
+(defun metal-org--icone-retour-ligne (couleur)
+  "Pictogramme SVG du retour à la ligne automatique, tracé en COULEUR."
+  (concat "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'>"
+          "<g fill='none' stroke='" couleur "' stroke-width='3'"
+          " stroke-linecap='round' stroke-linejoin='round'>"
+          "<path d='M5 9H31M5 18H26A5 5 0 0 1 26 28H19M5 28H11'/>"
+          "<path d='M23 24L19 28L23 32'/></g></svg>"))
+
+;; Un clic dans la barre d'une fenêtre ne sélectionne pas cette fenêtre.
+(defun metal-org--selectionner-fenetre-cliquee (event)
+  "Sélectionner la fenêtre où EVENT s'est produit, si c'est un clic."
+  (when (mouse-event-p event)
+    (let ((fenetre (posn-window (event-start event))))
+      (when (window-live-p fenetre)
+        (select-window fenetre)))))
+
+(defconst metal-org-icone-ajuster-table
+  (concat
+   "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'>"
+   "<rect x='3' y='3' width='30' height='19' rx='2.5' fill='#E1E8ED'"
+   " stroke='#66757F' stroke-width='2'/>"
+   "<path d='M4 9.5H32M13 4V21M23 4V21M4 15.5H32' fill='none'"
+   " stroke='#66757F' stroke-width='1.8'/>"
+   "<path d='M4 29.5H32M8.5 25.5L4 29.5L8.5 33.5M27.5 25.5L32 29.5L27.5 33.5'"
+   " fill='none' stroke='#2980b9' stroke-width='2.8'"
+   " stroke-linecap='round' stroke-linejoin='round'/></svg>")
+  "Pictogramme « ajuster la table à la largeur de la fenêtre ».")
+
+(defun metal-org-table-ajuster-bouton (&optional event)
+  "Ajuster la table au curseur, dans la fenêtre où EVENT s'est produit.
+Commande du bouton de la barre ; voir `metal-org-table-ajuster'."
+  (interactive (list last-nonmenu-event))
+  (metal-org--selectionner-fenetre-cliquee event)
+  (metal-org-table-ajuster))
+
+(defun metal-org-basculer-retour-ligne (&optional event)
+  "Activer ou désactiver le retour à la ligne automatique dans ce tampon.
+Désactivé, chaque ligne reste d'un seul tenant et déborde à droite de la
+fenêtre, ce qui convient aux tables larges.  Le texte du fichier n'est
+pas modifié.  EVENT est le clic sur le bouton, s'il y a lieu : on agit
+alors sur la fenêtre cliquée."
+  (interactive (list last-nonmenu-event))
+  (metal-org--selectionner-fenetre-cliquee event)
+  (if (bound-and-true-p visual-line-mode)
+      (progn
+        (visual-line-mode -1)
+        (setq-local truncate-lines t))
+    (visual-line-mode 1)
+    ;; Revenir au bord gauche si la fenêtre avait défilé vers la droite
+    (dolist (fenetre (get-buffer-window-list nil nil t))
+      (set-window-hscroll fenetre 0)))
+  (force-mode-line-update)
+  (message "Retour à la ligne automatique : %s"
+           (if visual-line-mode "activé" "désactivé")))
+
 (defun metal-org-toolbar-format ()
   "Construit la barre d'outils Org via `metal-toolbar-build'.
 Formatage typographique en lettres stylées (G/I/S/B), reste en emoji.
@@ -1042,7 +1099,7 @@ bascule vers la barre du secrétaire (qui remplace alors les boutons Org)."
   (let ((sec-p (and buffer-file-name
                     (string-suffix-p ".sec" buffer-file-name))))
     (metal-toolbar-build
-     '((:char "G" :style bold      :color "#2c3e50"
+     `((:char "G" :style bold      :color "#2c3e50"
               :tooltip "Gras" :command gras)
        (:char "I" :style italic    :color "#2c3e50"
               :tooltip "Italique" :command italique)
@@ -1060,6 +1117,17 @@ bascule vers la barre du secrétaire (qui remplace alors les boutons Org)."
        (:char "Extraire" :color "black" :scale 0.9 :menu t
               :tooltip "Extraire (gras / italique / souligné / barré)"
               :command my-header-line-menu)
+       ;; Bleu : lignes repliées ; gris : lignes d'un seul tenant.
+       (:svg ,(metal-org--icone-retour-ligne
+               (if (bound-and-true-p visual-line-mode) "#2980b9" "#8a8a8a"))
+             :repli "↩"
+             :tooltip ,(if (bound-and-true-p visual-line-mode)
+                           "Retour à la ligne : activé (cliquer pour désactiver)"
+                         "Retour à la ligne : désactivé (cliquer pour activer)")
+             :command metal-org-basculer-retour-ligne)
+       (:svg ,metal-org-icone-ajuster-table :repli "↔"
+             :tooltip "Ajuster la table à la fenêtre (C-c l) — rétablir : C-c L"
+             :command metal-org-table-ajuster-bouton)
        (:sep)
        (:emoji "📖" :tooltip "Wiktionnaire" :command search-wiktionary)
        (:emoji "🌐" :tooltip "Wikipédia" :command search-wikipedia)
