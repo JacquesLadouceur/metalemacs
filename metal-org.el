@@ -1700,6 +1700,9 @@ EVENT est le clic, s'il y a lieu."
 ;;  9. DRAG & DROP DE LIENS WEB DANS UN FICHIER ORG
 ;; ============================================================
 
+;; Sous-listes à plusieurs niveaux et ordre alphabétique des liens
+(require 'metal-signets)
+
 (defcustom metal-org-signets-dir
   (expand-file-name "~/Documents/MetalEmacs/Signets/")
   "Dossier contenant les fichiers de signets (`.org').
@@ -1717,7 +1720,7 @@ Pointe par défaut vers `Signets.org' dans `metal-org-signets-dir'.
 
 ;; Cache des sections — évite de relire le fichier à chaque drop
 (defvar metal-org--sections-cache nil
-  "Cache : (MODTIME . SECTIONS).")
+  "Cache : (MODTIME . CHEMINS), voir `metal-signets-chemins'.")
 
 (defcustom metal-org-dnd-demander-fichier t
   "Si non-nil, le drop demande d'abord dans quel fichier de signets classer.
@@ -1806,75 +1809,43 @@ fichier non téléchargé."
   (find-file metal-org-links-file))
 
 (defun metal-org-get-sections ()
-  "Retourne la liste des sections niveau 1, avec cache par date de modification."
+  "Retourne les chemins des sous-listes, avec cache par date de modification."
   (when (file-exists-p metal-org-links-file)
     (let ((modtime (file-attribute-modification-time
                     (file-attributes metal-org-links-file))))
       ;; Retourner le cache si le fichier n'a pas changé
-      (if (and metal-org--sections-cache
-               (equal modtime (car metal-org--sections-cache)))
-          (cdr metal-org--sections-cache)
-        ;; Sinon, relire (toujours en mode brut, jamais org-mode)
-        (let (sections)
-          (with-temp-buffer
-            (insert-file-contents metal-org-links-file)
-            (goto-char (point-min))
-            (while (re-search-forward "^\\* \\(.+\\)$" nil t)
-              (push (match-string 1) sections)))
-          (setq sections (nreverse sections))
-          (setq metal-org--sections-cache (cons modtime sections))
-          sections)))))
+      (unless (and metal-org--sections-cache
+                   (equal modtime (car metal-org--sections-cache)))
+        (setq metal-org--sections-cache
+              (cons modtime (metal-signets-chemins metal-org-links-file))))
+      (cdr metal-org--sections-cache))))
 
-(defun metal-org--inserer-sous-section (section ligne)
-  "Insérer LIGNE à la fin de SECTION dans le tampon courant.
-SECTION est créée à la fin du tampon si elle n'existe pas. LIGNE ne
-comporte pas de saut de ligne final. Le titre de section est ancré en
-fin de ligne : sans cela, « Cours » se serait inséré dans « Cours
-avancés »."
-  (goto-char (point-min))
-  (if (re-search-forward
-       (format "^\\* +%s[ \t]*$" (regexp-quote section)) nil t)
-      (progn
-        (forward-line 1)
-        (if (re-search-forward "^\\* " nil t)
-            (goto-char (match-beginning 0))
-          (goto-char (point-max)))
-        (skip-chars-backward " \t\n")
-        (insert "\n" ligne))
-    (goto-char (point-max))
-    (skip-chars-backward " \t\n")
-    (insert (format "\n\n* %s\n%s" section ligne)))
-  (goto-char (point-max))
-  (unless (bolp) (insert "\n")))
+(defun metal-org--insert-link (chemin title url)
+  "Insère le lien URL avec TITLE dans la sous-liste CHEMIN des signets.
+Le lien prend sa place alphabétique.  Écriture directe en mode brut — ne
+charge jamais org-mode."
+  (metal-org--chrono "écriture"
+    (metal-signets-inserer metal-org-links-file chemin
+                           (format "- [[%s][%s]]" url title)))
+  ;; Invalider le cache
+  (setq metal-org--sections-cache nil)
+  (message "✓ Lien ajouté sous « %s » : %s"
+           (metal-signets-chemin-nom chemin) title))
 
-(defun metal-org--insert-link (section title url)
-  "Insère le lien URL avec TITLE sous SECTION dans le fichier de signets.
-Écriture directe en mode brut — ne charge jamais org-mode.
-
-Le tampon éventuel est retrouvé par `find-buffer-visiting' et non par
-`get-buffer' sur le nom de base : ce dernier manquait les tampons
-renommés par uniquify (« Signets.org<2> ») et pouvait viser un tampon
-homonyme visitant un tout autre fichier, laissant alors coexister une
-écriture par `write-region' et un tampon périmé."
-  (let ((ligne (format "- [[%s][%s]]" url title))
-        (buf (find-buffer-visiting metal-org-links-file)))
-    (metal-org--chrono "écriture"
-      (if buf
-          ;; Tampon déjà ouvert — modifier en place
-          (with-current-buffer buf
-            (let ((inhibit-read-only t))
-              (save-excursion
-                (metal-org--inserer-sous-section section ligne))
-              (save-buffer)))
-        ;; Tampon pas ouvert — écriture rapide
-        (with-temp-buffer
-          (insert-file-contents metal-org-links-file)
-          (metal-org--inserer-sous-section section ligne)
-          (write-region (point-min) (point-max)
-                        metal-org-links-file nil 'silence))))
-    ;; Invalider le cache
-    (setq metal-org--sections-cache nil)
-    (message "✓ Lien ajouté sous « %s » : %s" section title)))
+(defun metal-org--nouvelle-sous-liste (chemins)
+  "Demander où créer une sous-liste, puis son nom ; retourner son chemin.
+CHEMINS sont les sous-listes existantes.  Retourne nil si on annule."
+  (when-let* ((parent (x-popup-menu
+                       (list '(300 300) (selected-frame))
+                       (list "✚ Créer la sous-liste dans"
+                             (cons ""
+                                   (cons '("(premier niveau)" . racine)
+                                         (mapcar (lambda (c)
+                                                   (cons (metal-signets-chemin-nom c) c))
+                                                 chemins)))))))
+    (let ((nom (string-trim (read-string "Nom de la nouvelle sous-liste : "))))
+      (unless (string-empty-p nom)
+        (append (unless (eq parent 'racine) parent) (list nom))))))
 
 (defvar metal-org--drop-en-attente nil
   "URL déposée, en attente de traitement par `metal-org--drop-traiter'.")
@@ -1965,23 +1936,26 @@ premier. Une option permet de créer un nouveau fichier de signets."
         (let* ((sections (metal-org--chrono "lecture des sections"
                            (metal-org-get-sections)))
                (menu-items (append
-                            (mapcar (lambda (s) (cons s s)) sections)
+                            (mapcar (lambda (c)
+                                      (cons (metal-signets-chemin-nom c) c))
+                                    sections)
                             '(("---")  ;; séparateur
-                              ("✚ Nouvelle section..." . __new__))))
+                              ("✚ Nouvelle sous-liste..." . __new__))))
                (choix (x-popup-menu
                        (list '(300 300) (selected-frame))
-                       (list (format "📎 Section dans %s"
+                       (list (format "📎 Sous-liste dans %s"
                                      (file-name-nondirectory fichier))
                              (cons "" menu-items)))))
           (when choix
-            (let* ((section (if (eq choix '__new__)
-                                (read-string "Nom de la nouvelle section : ")
-                              choix))
-                   (title (read-string "Titre du lien : "
-                                       (metal-org--extract-domain url)
-                                       nil url)))
-              (when (and section (not (string-empty-p section)))
-                (metal-org--insert-link section title url)))))))))
+            (when-let* ((chemin (if (eq choix '__new__)
+                                    (metal-org--nouvelle-sous-liste sections)
+                                  choix)))
+              (metal-org--insert-link
+               chemin
+               (read-string "Titre du lien : "
+                            (metal-org--extract-domain url)
+                            nil url)
+               url))))))))
 
 (defun metal-org--extract-domain (url)
   "Extrait le nom de domaine d'une URL pour suggestion de titre."

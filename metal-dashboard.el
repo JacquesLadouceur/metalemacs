@@ -20,6 +20,7 @@
 (require 'url)
 (require 'xml)
 (require 'metal-icones nil t)
+(require 'metal-signets)
 
 ;; Fournies par `metal-quarto.el'.  Chargement non forcé ici : la création
 ;; de document teste `fboundp' et retombe sur la front matter complète si
@@ -183,8 +184,244 @@ Le titre est dérivé du nom de fichier (sans extension)."
             "#+LATEX_CLASS: article\n"
             "#+LATEX_HEADER: \\usepackage[margin=1in]{geometry}\n\n")))
 
+;; Les dossiers de notes sont de vrais sous-dossiers de
+;; `metal-dashboard-notes-dir' : ceux créés dans l'explorateur ou le
+;; Finder apparaissent donc aussi dans le tampon.
+
+(defvar metal-dashboard--notes-dossier nil
+  "Dossier affiché dans `*Notes rapides*' ; nil pour la racine.")
+
+(defun metal-dashboard--notes-dossier-courant ()
+  "Retourner le dossier affiché, ou la racine s'il n'existe plus."
+  (file-name-as-directory
+   (if (and metal-dashboard--notes-dossier
+            (file-directory-p metal-dashboard--notes-dossier))
+       metal-dashboard--notes-dossier
+     metal-dashboard-notes-dir)))
+
+(defun metal-dashboard--notes-racine-p (dossier)
+  "Non nil si DOSSIER est la racine des notes rapides."
+  (string= (file-name-as-directory (expand-file-name dossier))
+           (file-name-as-directory (expand-file-name metal-dashboard-notes-dir))))
+
+(defun metal-dashboard--notes-sous-dossiers (dossier)
+  "Retourner les sous-dossiers de DOSSIER, par ordre alphabétique.
+Les dossiers cachés ou techniques (« . », « _ », ltximg) sont ignorés."
+  (when (file-directory-p dossier)
+    (sort (seq-filter
+           (lambda (f)
+             (and (file-directory-p f)
+                  (not (string= (file-name-nondirectory f) "ltximg"))))
+           (directory-files dossier t "\\`[^._]" t))
+          (lambda (a b)
+            (string< (metal-dashboard--signets-clef-tri (file-name-nondirectory a))
+                     (metal-dashboard--signets-clef-tri (file-name-nondirectory b)))))))
+
+(defun metal-dashboard--notes-tous-dossiers (&optional dossier)
+  "Retourner tous les dossiers de notes sous DOSSIER (défaut : la racine)."
+  (cl-loop for d in (metal-dashboard--notes-sous-dossiers
+                     (or dossier metal-dashboard-notes-dir))
+           collect d
+           unless (file-symlink-p d)
+           append (metal-dashboard--notes-tous-dossiers d)))
+
+(defun metal-dashboard--notes-nom-dossier (dossier)
+  "Retourner le nom affiché de DOSSIER, relatif à la racine des notes."
+  (if (metal-dashboard--notes-racine-p dossier)
+      "Notes rapides"
+    (directory-file-name
+     (file-relative-name dossier metal-dashboard-notes-dir))))
+
+(defun metal-dashboard--notes-aller (dossier)
+  "Afficher DOSSIER dans le tampon `*Notes rapides*'."
+  (setq metal-dashboard--notes-dossier dossier)
+  (switch-to-buffer (metal-dashboard--notes-rendre))
+  (goto-char (point-min)))
+
+(defun metal-dashboard--notes-remonter ()
+  "Revenir au dossier parent, sans dépasser la racine des notes."
+  (interactive)
+  (let ((d (metal-dashboard--notes-dossier-courant)))
+    (unless (metal-dashboard--notes-racine-p d)
+      (metal-dashboard--notes-aller
+       (file-name-directory (directory-file-name d))))))
+
+(defun metal-dashboard--notes-valider-nom-dossier (nom)
+  "Retourner NOM élagué, ou signaler une erreur s'il est inutilisable."
+  (setq nom (string-trim nom))
+  (when (string-empty-p nom)
+    (user-error "Nom de dossier vide"))
+  (when (string-match-p "\\`[._]\\|[\\/:*?\"<>|]" nom)
+    (user-error "Nom de dossier non valide : %s" nom))
+  nom)
+
+(defun metal-dashboard--notes-creer-dossier (nom parent)
+  "Créer le dossier NOM dans PARENT et retourner son chemin."
+  (setq nom (metal-dashboard--notes-valider-nom-dossier nom))
+  (let ((d (expand-file-name nom parent)))
+    (when (file-exists-p d)
+      (user-error "« %s » existe déjà" nom))
+    (make-directory d t)
+    d))
+
+(defun metal-dashboard--notes-nouveau-dossier ()
+  "Demander un nom et créer un dossier dans le dossier affiché."
+  (interactive)
+  (metal-dashboard--notes-creer-dossier
+   (read-string "Nom du dossier : ")
+   (metal-dashboard--notes-dossier-courant))
+  (metal-dashboard--notes-actualiser))
+
+(defun metal-dashboard--notes-choisir-dossier (note evenement)
+  "Demander où déplacer NOTE et retourner le dossier choisi, ou nil.
+NOTE est une note ou un dossier ; un dossier ne peut aller ni dans
+lui-même ni dans un de ses sous-dossiers.  Menu contextuel si EVENEMENT
+vient de la souris, minibuffer sinon."
+  (let* ((ici (file-name-directory note))
+         (dossiers (cl-remove-if
+                    (lambda (d)
+                      (or (string= (file-name-as-directory d) ici)
+                          (and (file-directory-p note)
+                               (string-prefix-p (file-name-as-directory note)
+                                                (file-name-as-directory d)))))
+                    (cons (file-name-as-directory
+                           (expand-file-name metal-dashboard-notes-dir))
+                          (metal-dashboard--notes-tous-dossiers))))
+         (choix (mapcar (lambda (d)
+                          (cons (metal-dashboard--notes-nom-dossier d) d))
+                        dossiers))
+         (reponse
+          (if (mouse-event-p evenement)
+              (x-popup-menu
+               evenement
+               (list (format "Déplacer « %s » vers" (file-name-base note))
+                     (cons ""
+                           (append choix '(("Nouveau dossier…" . nouveau))))))
+            (let ((nom (completing-read
+                        (format "Déplacer « %s » vers : " (file-name-base note))
+                        (append (mapcar #'car choix) '("Nouveau dossier…"))
+                        nil t)))
+              (if (string= nom "Nouveau dossier…")
+                  'nouveau
+                (cdr (assoc nom choix)))))))
+    (if (eq reponse 'nouveau)
+        (metal-dashboard--notes-creer-dossier
+         (read-string "Nom du dossier : ") metal-dashboard-notes-dir)
+      reponse)))
+
+(defun metal-dashboard--notes-deplacer (note &optional evenement)
+  "Déplacer NOTE (note ou dossier) dans un autre dossier de notes.
+Les tampons déjà ouverts suivent.  EVENEMENT, par défaut le dernier
+reçu, détermine si le choix se fait dans un menu ou au minibuffer."
+  (setq note (directory-file-name note))
+  (when-let* ((dossier (metal-dashboard--notes-choisir-dossier
+                        note (or evenement last-input-event))))
+    (let ((cible (expand-file-name (file-name-nondirectory note) dossier))
+          (nom (if (file-directory-p note)
+                   (file-name-nondirectory note)
+                 (file-name-base note))))
+      (when (file-exists-p cible)
+        (user-error "« %s » existe déjà dans « %s »"
+                    nom (metal-dashboard--notes-nom-dossier dossier)))
+      (metal-dashboard--notes-relocaliser note cible)
+      (metal-dashboard--notes-actualiser)
+      (message "« %s » → « %s »"
+               nom (metal-dashboard--notes-nom-dossier dossier)))))
+
+(defun metal-dashboard--notes-relocaliser (source cible)
+  "Renommer SOURCE (note ou dossier) en CIBLE ; les tampons ouverts suivent."
+  (let ((suivis
+         (if (file-directory-p source)
+             (mapcar (lambda (e) (cons (car e) (expand-file-name (cdr e) cible)))
+                     (metal-dashboard--notes-tampons-dans source))
+           (when-let* ((b (find-buffer-visiting source)))
+             (list (cons b cible))))))
+    (rename-file source cible t)
+    (dolist (e suivis)
+      (with-current-buffer (car e)
+        (set-visited-file-name (cdr e) t t)))))
+
+(defun metal-dashboard--notes-tampons-dans (dossier)
+  "Retourner les (TAMPON . CHEMIN-RELATIF) des fichiers ouverts sous DOSSIER.
+Les liens des dossiers sont résolus, mais pas celui du fichier lui-même :
+une note liée à iCloud est un lien symbolique et reste à sa place ici."
+  (let ((racine (file-name-as-directory (file-truename dossier))))
+    (cl-loop for b in (buffer-list)
+             for f = (buffer-file-name b)
+             for reel = (and f (not (file-remote-p f))
+                             (expand-file-name
+                              (file-name-nondirectory f)
+                              (file-truename (file-name-directory f))))
+             when (and reel (string-prefix-p racine reel))
+             collect (cons b (substring reel (length racine))))))
+
+(defun metal-dashboard--notes-renommer-dossier (dossier)
+  "Demander un nouveau nom et renommer DOSSIER.
+Les tampons ouverts sur ses fichiers suivent."
+  (let* ((source (directory-file-name dossier))
+         (ancien (file-name-nondirectory source))
+         (nom (metal-dashboard--notes-valider-nom-dossier
+               (read-string "Nouveau nom du dossier : " ancien)))
+         (cible (expand-file-name nom (file-name-directory source))))
+    (unless (string= nom ancien)
+      ;; Même dossier : simple changement de casse (macOS, Windows).
+      (when (and (file-exists-p cible) (not (file-equal-p source cible)))
+        (user-error "« %s » existe déjà" nom))
+      (metal-dashboard--notes-relocaliser source cible)
+      (metal-dashboard--notes-actualiser)
+      (message "« %s » renommé « %s »" ancien nom))))
+
+(defun metal-dashboard--notes-supprimer-dossier (dossier)
+  "Mettre DOSSIER et son contenu dans la corbeille, après confirmation.
+Rien n'est supprimé si la copie dans la corbeille MetalEmacs échoue."
+  (let* ((source (directory-file-name dossier))
+         (nom (file-name-nondirectory source))
+         (n (length (directory-files-recursively source "")))
+         (tampons (mapcar #'car (metal-dashboard--notes-tampons-dans source))))
+    (when (cl-some #'buffer-modified-p tampons)
+      (user-error "Un fichier de « %s » a des modifications non sauvegardées" nom))
+    (when (yes-or-no-p
+           (if (zerop n)
+               (format "Supprimer le dossier vide « %s » ? " nom)
+             (format "Mettre « %s » (%d fichier%s) à la corbeille ? "
+                     nom n (if (> n 1) "s" ""))))
+      (unless (or (zerop n)
+                  (and (fboundp 'metal-securite--copier-dossier-vers-corbeille)
+                       (metal-securite--copier-dossier-vers-corbeille source)))
+        (user-error "Copie dans la corbeille impossible : « %s » n'a pas été supprimé" nom))
+      (mapc #'kill-buffer tampons)
+      (delete-directory source t t)
+      (metal-dashboard--notes-actualiser)
+      (message (if (zerop n) "« %s » supprimé" "« %s » mis à la corbeille") nom))))
+
+(defun metal-dashboard--notes-menu-dossier (dossier)
+  "Afficher le menu contextuel de DOSSIER."
+  (let ((evenement last-input-event))
+    (pcase (x-popup-menu
+            evenement
+            (list (file-name-nondirectory (directory-file-name dossier))
+                  '("" ("Déplacer vers…" . deplacer)
+                    ("Renommer…" . renommer)
+                    ("Supprimer…" . supprimer))))
+      ('deplacer (metal-dashboard--notes-deplacer dossier evenement))
+      ('renommer (metal-dashboard--notes-renommer-dossier dossier))
+      ('supprimer (metal-dashboard--notes-supprimer-dossier dossier)))))
+
+(defun metal-dashboard--notes-deplacer-au-point ()
+  "Déplacer la note ou le dossier de la ligne ; sinon, demander quelle note."
+  (interactive)
+  (let ((note (get-text-property (line-beginning-position)
+                                 'metal-dashboard-note)))
+    (unless note
+      (let ((notes (mapcar (lambda (e) (cons (file-name-base (car e)) (car e)))
+                           (metal-dashboard--notes-liste-fichiers))))
+        (unless notes (user-error "Aucune note dans ce dossier"))
+        (setq note (cdr (assoc (completing-read "Note à déplacer : " notes nil t)
+                               notes)))))
+    (metal-dashboard--notes-deplacer note)))
+
 (defun metal-dashboard--notes-creer-nouvelle ()
-  "Demander un nom de note et la créer dans `metal-dashboard-notes-dir'.
+  "Demander un nom de note et la créer dans le dossier affiché.
 Si l'utilisateur n'a pas tapé l'extension .org, elle est ajoutée
 automatiquement. Si le fichier existe déjà, il est simplement ouvert."
   (interactive)
@@ -193,7 +430,7 @@ automatiquement. Si le fichier existe déjà, il est simplement ouvert."
                            nom
                          (concat nom ".org")))
          (filepath (expand-file-name nom-avec-ext
-                                     metal-dashboard-notes-dir))
+                                     (metal-dashboard--notes-dossier-courant)))
          (nouveau (not (file-exists-p filepath))))
     (when (string-empty-p nom)
       (user-error "Nom de note vide"))
@@ -202,16 +439,16 @@ automatiquement. Si le fichier existe déjà, il est simplement ouvert."
       (metal-dashboard--notes-creer-template filepath)
       (save-buffer))))
 
-(defun metal-dashboard--notes-liste-fichiers ()
-  "Retourner la liste des fichiers .org du dossier des notes rapides.
+(defun metal-dashboard--notes-liste-fichiers (&optional dossier)
+  "Retourner la liste des fichiers .org de DOSSIER (défaut : celui affiché).
 Chaque élément est un cons (FILEPATH . MTIME) où MTIME est le
 moment de la dernière modification."
-  (let ((dir metal-dashboard-notes-dir))
+  (let ((dir (or dossier (metal-dashboard--notes-dossier-courant))))
     (when (file-directory-p dir)
       (mapcar (lambda (f)
                 (cons f (file-attribute-modification-time
                          (file-attributes f))))
-              (directory-files dir t "\\.org\\'" t)))))
+              (directory-files dir t "\\`[^.].*\\.org\\'" t)))))
 
 (defun metal-dashboard--notes-trier (fichiers critere)
   "Trier la liste FICHIERS selon CRITERE (`date' ou `nom').
@@ -248,13 +485,43 @@ casse et accents sont ignorés : « À faire » se range avec les A."
   (interactive)
   (setq metal-dashboard-notes-tri
         (if (eq metal-dashboard-notes-tri 'date) 'nom 'date))
-  (metal-dashboard-notes-ouvrir))
+  (metal-dashboard--notes-actualiser))
+
+(defun metal-dashboard--notes-actualiser ()
+  "Redessiner `*Notes rapides*' en restant dans le dossier affiché."
+  (interactive)
+  (switch-to-buffer (metal-dashboard--notes-rendre)))
+
+(defun metal-dashboard--notes-entree-dossier (dossier)
+  "Construire l'entrée de liste de DOSSIER."
+  (let* ((notes (cl-loop for d in (cons dossier
+                                        (metal-dashboard--notes-tous-dossiers dossier))
+                         append (metal-dashboard--notes-liste-fichiers d)))
+         (n (length notes))
+         (recente (cdr (car (metal-dashboard--notes-trier notes 'date)))))
+    (list :nom (file-name-nondirectory dossier)
+          :pastille (metal-dashboard--icone "📁")
+          :info (if (zerop n) "vide" (format "%d note%s" n (if (> n 1) "s" "")))
+          :date (if recente
+                    (metal-dashboard--notes-format-date-relative recente)
+                  "")
+          :aide (format "Ouvrir le dossier %s\nClic droit : déplacer, renommer, supprimer"
+                        (file-name-nondirectory dossier))
+          :note dossier
+          :clic-droit (lambda () (metal-dashboard--notes-menu-dossier dossier))
+          :action (lambda () (metal-dashboard--notes-aller dossier)))))
 
 (defun metal-dashboard--notes-rendre ()
-  "Dessiner le tampon `*Notes rapides*' et le retourner (sans l'afficher)."
+  "Dessiner le tampon `*Notes rapides*' et le retourner (sans l'afficher).
+Les dossiers viennent en premier, par ordre alphabétique ; le tri choisi
+s'applique aux notes."
   (let* ((buf (get-buffer-create "*Notes rapides*"))
+         (dossier (metal-dashboard--notes-dossier-courant))
+         (racine (metal-dashboard--notes-racine-p dossier))
+         (dossiers (metal-dashboard--notes-sous-dossiers dossier))
+         (nd (length dossiers))
          (fichiers (metal-dashboard--notes-trier
-                    (metal-dashboard--notes-liste-fichiers)
+                    (metal-dashboard--notes-liste-fichiers dossier)
                     metal-dashboard-notes-tri))
          (n (length fichiers))
          (plus-recente (and fichiers
@@ -267,42 +534,68 @@ casse et accents sont ignorés : « À faire » se range avec les A."
     (metal-dashboard--liste-rendre
      buf
      (list
-      :titre "Notes rapides"
-      :dossier metal-dashboard-notes-dir
-      :resume (if plus-recente
-                  (format "%d note%s  ·  la plus récente modifiée %s"
-                          n (if (> n 1) "s" "")
-                          (metal-dashboard--notes-format-date-relative plus-recente))
-                "Aucune note")
-      :pilules (list (metal-dashboard--pilule
-                      "#C9A220" "Nouvelle note"
-                      "Créer une note (touche n)" creer))
+      :titre (if racine
+                 "Notes rapides"
+               (replace-regexp-in-string
+                "/" " › " (metal-dashboard--notes-nom-dossier dossier)))
+      :dossier dossier
+      :resume (concat
+               (if (zerop nd) ""
+                 (format "%d dossier%s  ·  " nd (if (> nd 1) "s" "")))
+               (if plus-recente
+                   (format "%d note%s  ·  la plus récente modifiée %s"
+                           n (if (> n 1) "s" "")
+                           (metal-dashboard--notes-format-date-relative plus-recente))
+                 "Aucune note"))
+      :pilules (append
+                (unless racine
+                  (list (metal-dashboard--pilule
+                         "#8A93A0" "Retour"
+                         "Revenir au dossier parent (touche ^)"
+                         #'metal-dashboard--notes-remonter)))
+                (list (metal-dashboard--pilule
+                       "#C9A220" "Nouvelle note"
+                       "Créer une note dans ce dossier (touche n)" creer)
+                      (metal-dashboard--pilule
+                       "#4A78C8" "Nouveau dossier"
+                       "Créer un dossier (touche d)"
+                       #'metal-dashboard--notes-nouveau-dossier)))
       :section "Notes"
       :tri metal-dashboard-notes-tri
       :basculer-tri #'metal-dashboard--notes-changer-tri
-      :rafraichir #'metal-dashboard-notes-ouvrir
+      :rafraichir #'metal-dashboard--notes-actualiser
       :entrees
-      (mapcar (lambda (entree)
-                (let ((f (car entree)))
-                  (list :nom (file-name-base f)
-                        :date (metal-dashboard--notes-format-date-relative (cdr entree))
-                        :aide (format "Ouvrir %s" (abbreviate-file-name f))
-                        :action (lambda ()
-                                  (let ((liste (current-buffer)))
-                                    (find-file f)
-                                    (kill-buffer liste))))))
-              fichiers)
-      :clavier `(("n" . ,creer))
-      :touches '(("n" . "nouvelle note"))))
+      (append
+       (mapcar #'metal-dashboard--notes-entree-dossier dossiers)
+       (mapcar (lambda (entree)
+                 (let ((f (car entree)))
+                   (list :nom (file-name-base f)
+                         :date (metal-dashboard--notes-format-date-relative (cdr entree))
+                         :aide (format "Ouvrir %s\nClic droit : déplacer dans un dossier"
+                                       (abbreviate-file-name f))
+                         :note f
+                         :clic-droit (lambda () (metal-dashboard--notes-deplacer f))
+                         :action (lambda ()
+                                   (let ((liste (current-buffer)))
+                                     (find-file f)
+                                     (kill-buffer liste))))))
+               fichiers))
+      :clavier `(("n" . ,creer)
+                 ("d" . metal-dashboard--notes-nouveau-dossier)
+                 ("m" . metal-dashboard--notes-deplacer-au-point)
+                 ("^" . metal-dashboard--notes-remonter))
+      :touches '(("n" . "note") ("d" . "dossier") ("m" . "déplacer"))))
     buf))
 
 (defun metal-dashboard-notes-ouvrir ()
-  "Ouvrir le buffer `*Notes rapides*' listant les notes du dossier.
-Si le dossier n'existe pas, le créer. Si aucune note n'existe,
-demander immédiatement un nom pour créer la première."
+  "Ouvrir le buffer `*Notes rapides*' à la racine du dossier des notes.
+Si le dossier n'existe pas, le créer. S'il ne contient ni note ni
+dossier, demander immédiatement un nom pour créer la première note."
   (interactive)
   (make-directory metal-dashboard-notes-dir t)
-  (if (null (metal-dashboard--notes-liste-fichiers))
+  (setq metal-dashboard--notes-dossier nil)
+  (if (and (null (metal-dashboard--notes-liste-fichiers))
+           (null (metal-dashboard--notes-sous-dossiers metal-dashboard-notes-dir)))
       ;; Aucune note : on demande directement un nom.
       (call-interactively #'metal-dashboard--notes-creer-nouvelle)
     (switch-to-buffer (metal-dashboard--notes-rendre))))
@@ -365,7 +658,7 @@ moment de la dernière modification."
       (mapcar (lambda (f)
                 (cons f (file-attribute-modification-time
                          (file-attributes f))))
-              (directory-files dir t "\\.org\\'" t)))))
+              (directory-files dir t "\\`[^.].*\\.org\\'" t)))))
 
 (defun metal-dashboard--signets-trier (fichiers critere)
   "Trier la liste FICHIERS selon CRITERE (`date' ou `nom').
@@ -484,19 +777,6 @@ qui ignorent Range renvoient simplement tout, sans dommage)."
        (list cellule) t t))
     cellule))
 
-(defun metal-dashboard--signets-sections (filepath)
-  "Retourner la liste des titres de niveau 1 du fichier FILEPATH."
-  (when (file-exists-p filepath)
-    (with-temp-buffer
-      (insert-file-contents filepath)
-      (goto-char (point-min))
-      (let (titres)
-        (while (re-search-forward "^\\* +\\(.*\\)$" nil t)
-          (let ((titre (string-trim (match-string 1))))
-            (unless (string-empty-p titre)
-              (push titre titres))))
-        (nreverse titres)))))
-
 (defun metal-dashboard--signets-clef-tri (chaine)
   "Retourner la clef de comparaison de CHAINE : minuscules, sans accents.
 La décomposition NFD sépare la lettre de son signe diacritique, qui est
@@ -504,14 +784,6 @@ ensuite retiré : « Éducation » et « education » donnent la même clef."
   (replace-regexp-in-string
    "[\u0300-\u036f]" ""
    (ucs-normalize-NFD-string (downcase chaine))))
-
-(defun metal-dashboard--signets-trier-sections (sections)
-  "Retourner SECTIONS triées alphabétiquement, casse et accents ignorés."
-  (mapcar #'cdr
-          (sort (mapcar (lambda (s)
-                          (cons (metal-dashboard--signets-clef-tri s) s))
-                        sections)
-                (lambda (a b) (string-lessp (car a) (car b))))))
 
 (defun metal-dashboard--signets-table (candidats)
   "Retourner une table de complétion préservant l'ordre de CANDIDATS.
@@ -525,60 +797,27 @@ la liste selon leur propre tri et défont le tri sans accents."
 
 (defcustom metal-dashboard-signets-prefixe "- "
   "Préfixe des entrées de signet écrites dans les fichiers .org.
-Vaut « - » : les signets sont des éléments de liste sous la section.
-Mettre « ** » pour en faire des titres de niveau 2."
+Vaut « - » : les signets sont des éléments de liste, classés par ordre
+alphabétique dans leur sous-liste.  Avec un autre préfixe (« ** » pour des
+titres), ils sont ajoutés à la fin, sans être classés."
   :type 'string
   :group 'metal-dashboard)
 
-(defun metal-dashboard--signets-inserer-ligne (section ligne)
-  "Insérer LIGNE à la fin de SECTION dans le tampon courant.
-SECTION est créée à la fin du tampon si elle n'existe pas."
-  (goto-char (point-min))
-  (if (re-search-forward
-       (format "^\\* +%s[ \t]*$" (regexp-quote section)) nil t)
-      (progn
-        (forward-line 1)
-        (if (re-search-forward "^\\* " nil t)
-            (goto-char (match-beginning 0))
-          (goto-char (point-max)))
-        (skip-chars-backward " \t\n"))
-    (goto-char (point-max))
-    (skip-chars-backward " \t\n")
-    (insert (format "\n\n* %s" section)))
-  (insert "\n" ligne)
-  (goto-char (point-max))
-  (unless (bolp) (insert "\n")))
-
-(defun metal-dashboard--signets-inserer (filepath section url titre)
-  "Insérer le signet URL/TITRE à la fin de SECTION dans FILEPATH.
-L'entrée est écrite avec `metal-dashboard-signets-prefixe'.  La section
-est créée à la fin du fichier si elle n'existe pas.
-
-Si aucun tampon ne visite FILEPATH, l'écriture passe par un tampon
-temporaire : `find-file-noselect' déclencherait l'initialisation
-complète d'org-mode — font-lock sur tout le fichier, cache
-org-element — pour ajouter une seule ligne."
-  (let ((ligne (format "%s[[%s][%s]]"
-                       metal-dashboard-signets-prefixe url
-                       (if (string-empty-p titre) url titre)))
-        (tampon (find-buffer-visiting filepath)))
-    (if tampon
-        (with-current-buffer tampon
-          (save-excursion
-            (metal-dashboard--signets-inserer-ligne section ligne))
-          (save-buffer))
-      (with-temp-buffer
-        (when (file-exists-p filepath)
-          (insert-file-contents filepath))
-        (metal-dashboard--signets-inserer-ligne section ligne)
-        (write-region (point-min) (point-max) filepath nil 'silence)))))
+(defun metal-dashboard--signets-inserer (filepath chemin url titre)
+  "Insérer le signet URL/TITRE dans la sous-liste CHEMIN de FILEPATH.
+L'entrée est écrite avec `metal-dashboard-signets-prefixe', à sa place
+alphabétique.  La sous-liste est créée si elle n'existe pas."
+  (metal-signets-inserer
+   filepath chemin
+   (format "%s[[%s][%s]]" metal-dashboard-signets-prefixe url
+           (if (string-empty-p titre) url titre))))
 
 (defun metal-dashboard-signets-ajouter-lien ()
   "Ajouter un signet à partir du lien copié dans le presse-papiers.
 L'adresse est reprise automatiquement du presse-papiers ; elle n'est
 demandée que si celui-ci n'en contient aucune.  Demande ensuite la liste
-de destination (si plusieurs existent), la section Org de niveau 1 où
-classer le signet, puis le titre — récupéré en arrière-plan depuis la
+de destination (si plusieurs existent), la sous-liste où classer le signet
+(« Cours > Corpus » en crée une nouvelle), puis le titre — récupéré en arrière-plan depuis la
 page distante."
   (interactive)
   (let ((fichiers (mapcar #'car (metal-dashboard--signets-liste-fichiers))))
@@ -605,24 +844,35 @@ page distante."
       ;; temps de choisir la section, la réponse distante est arrivée et
       ;; l'attente devient invisible.
       (let* ((attente (metal-dashboard--signets-titre-async url))
-             (sections (metal-dashboard--signets-trier-sections
-                        (or (metal-dashboard--signets-sections fichier)
-                            '("Général"))))
-             (section (completing-read
-                       "Section : "
-                       (metal-dashboard--signets-table sections)
-                       nil nil nil nil (car sections)))
+             (chemins (or (metal-signets-chemins fichier) '(("Général"))))
+             (noms (mapcar #'metal-signets-chemin-nom chemins))
+             (chemin (metal-signets-lire-chemin
+                      (completing-read
+                       "Sous-liste (« A > B » pour en créer une) : "
+                       (metal-dashboard--signets-table noms)
+                       nil nil nil nil (car noms))
+                      chemins))
              (titre (read-string "Titre : " (or (car attente) ""))))
-        (metal-dashboard--signets-inserer fichier section url titre)
+        (metal-dashboard--signets-inserer fichier chemin url titre)
         (message "Signet ajouté dans %s (%s)"
-                 (file-name-nondirectory fichier) section)))))
+                 (file-name-nondirectory fichier)
+                 (metal-signets-chemin-nom chemin))))))
 
 (defun metal-dashboard--signets-compter (filepath)
-  "Retourner (LIENS . SECTIONS) : nombre de liens Org et de titres de niveau 1."
+  "Retourner (LIENS . SOUS-LISTES) du fichier FILEPATH, à tous les niveaux."
   (with-temp-buffer
     (insert-file-contents filepath)
     (cons (how-many "\\[\\[[a-z]+:" (point-min) (point-max))
-          (how-many "^\\* " (point-min) (point-max)))))
+          (length (metal-signets-arbre)))))
+
+(defun metal-dashboard--signets-menu (fichier)
+  "Afficher le menu contextuel de la liste de signets FICHIER."
+  (when (eq (x-popup-menu last-input-event
+                          (list (file-name-base fichier)
+                                '("" ("Classer les liens par ordre alphabétique" . trier))))
+            'trier)
+    (metal-signets-trier-fichier fichier)
+    (metal-dashboard--signets-rendre)))
 
 (defun metal-dashboard--signets-rendre ()
   "Dessiner le tampon `*Signets*' et le retourner (sans l'afficher)."
@@ -673,9 +923,11 @@ page distante."
            (list :nom (file-name-base f)
                  :info (format "%s  ·  %s"
                                (funcall pluriel (car compte) "lien")
-                               (funcall pluriel (cdr compte) "section"))
+                               (funcall pluriel (cdr compte) "sous-liste"))
                  :date (metal-dashboard--notes-format-date-relative (cdr entree))
-                 :aide (format "Ouvrir %s" (abbreviate-file-name f))
+                 :aide (format "Ouvrir %s\nClic droit : classer les liens"
+                               (abbreviate-file-name f))
+                 :clic-droit (lambda () (metal-dashboard--signets-menu f))
                  :action (lambda ()
                            (let ((liste (current-buffer)))
                              (when (fboundp 'metal-org-selectionner-signets)
@@ -1757,7 +2009,10 @@ SPEC est une plist :
   :tri :basculer-tri       critère courant (`date'/`nom') et sa commande ;
   :tri-libelle             libellé du critère autre que `nom' (« date ») ;
   :rafraichir              commande de la touche g ;
-  :entrees                 plists (:nom :info :date :aide :action) ;
+  :entrees                 plists (:nom :info :date :aide :action), avec
+                           au besoin :pastille (à la place de ORG),
+                           :clic-droit (action) et :note (fichier
+                           ou dossier de la ligne) ;
   :clavier :touches        raccourcis propres (touche . action) et leur
                            libellé pour le pied de page."
   (with-current-buffer buf
@@ -1833,13 +2088,23 @@ SPEC est une plist :
                       (plist-get e :nom)
                       (max 12 (- (if avec-info x-info x-date) x-nom 2))
                       nil nil "…"))
-                (action (plist-get e :action)))
+                (action (plist-get e :action))
+                (debut (point)))
             (insert (metal-dashboard--cliquable
-                     (concat (metal-dashboard--pastille 'org)
+                     (concat (or (plist-get e :pastille)
+                                 (metal-dashboard--pastille 'org))
                              (metal-dashboard--aller x-nom)
                              (propertize nom 'face '(:weight semi-bold)))
                      action
                      (plist-get e :aide)))
+            (when-let* ((droit (plist-get e :clic-droit))
+                        (carte (get-text-property debut 'keymap)))
+              ;; La carte du texte passe avant celle de `context-menu-mode'.
+              (define-key carte [down-mouse-3] #'ignore)
+              (define-key carte [mouse-3] (metal-dashboard--commande droit)))
+            (when (plist-get e :note)
+              (put-text-property debut (point) 'metal-dashboard-note
+                                 (plist-get e :note)))
             (when (and avec-info (plist-get e :info))
               (insert (metal-dashboard--aller x-info)
                       (propertize (plist-get e :info)
@@ -1912,6 +2177,89 @@ SPEC est une plist :
                   (treemacs))))
             ;; Ouvrir le dashboard
             (metal-dashboard-open)))
+
+;; ── Pas d'onglet *scratch* au démarrage ─────────────────────────────
+
+(defun metal-dashboard--retirer-scratch ()
+  "Retirer l'onglet *scratch* : seul le tableau de bord reste au démarrage.
+Les onglets d'une fenêtre sont les tampons qu'elle a déjà montrés ; il
+suffit d'ôter *scratch* de son historique.  Le tampon existe toujours."
+  (when-let* ((scratch (get-buffer "*scratch*")))
+    (dolist (win (window-list nil 'no-minibuf))
+      (set-window-prev-buffers
+       win (assq-delete-all scratch (copy-sequence (window-prev-buffers win))))
+      (set-window-next-buffers
+       win (remq scratch (window-next-buffers win))))
+    (force-mode-line-update t)))
+
+;; Après le tableau de bord, qu'init.el rouvre dans un minuteur de 0,1 s.
+(add-hook 'window-setup-hook
+          (lambda ()
+            (run-with-idle-timer 0.3 nil #'metal-dashboard--retirer-scratch)))
+
+;; ── Dernier onglet fermé : revenir au tableau de bord ────────────────
+
+(declare-function tab-line-tabs-window-buffers "tab-line")
+
+(defun metal-dashboard--reprendre-fenetre (win)
+  "Afficher le tableau de bord dans WIN, comme seul onglet."
+  (when (window-live-p win)
+    (select-window win)
+    (switch-to-buffer (metal-dashboard-open))
+    (set-window-prev-buffers win nil)
+    (set-window-next-buffers win nil)
+    (force-mode-line-update t)))
+
+(defun metal-dashboard--onglet-unique (win)
+  "Retourner le tampon de WIN s'il est son seul onglet, sinon nil.
+Toujours nil dans une fenêtre latérale (consoles, explorateur)."
+  (and (window-live-p win)
+       (not (window-minibuffer-p win))
+       (not (window-parameter win 'window-side))
+       (null (cdr (with-selected-window win (tab-line-tabs-window-buffers))))
+       (window-buffer win)))
+
+(defun metal-dashboard--si-ferme (win dernier)
+  "Reprendre WIN si DERNIER, son unique onglet, n'y est plus affiché.
+Rien ne change si la fermeture a été annulée ou si la fenêtre a disparu."
+  (when (and dernier (window-live-p win)
+             (not (eq (window-buffer win) dernier)))
+    (metal-dashboard--reprendre-fenetre win)))
+
+(defun metal-dashboard--apres-dernier-onglet (fermer &optional e)
+  "Appeler FERMER avec E, puis afficher le tableau de bord s'il ne reste rien.
+Sans cela, Emacs montrerait *scratch* ou un tampon quelconque."
+  (let* ((win (if (consp e) (posn-window (event-start e)) (selected-window)))
+         (dernier (metal-dashboard--onglet-unique win)))
+    (prog1 (funcall fermer e)
+      (metal-dashboard--si-ferme win dernier))))
+
+;; Clic sur le × : s'ajoute à la version de `tab-line-close-tab' d'init.el.
+(with-eval-after-load 'tab-line
+  (advice-add 'tab-line-close-tab :around
+              #'metal-dashboard--apres-dernier-onglet))
+
+;; Fermeture au clavier (C-x k).
+(defvar metal-dashboard--avant-kill nil
+  "Cons (FENÊTRE . SEUL-ONGLET) relevé avant une commande de fermeture.")
+
+(defun metal-dashboard--relever-avant-kill ()
+  "Relever l'onglet unique de la fenêtre avant C-x k."
+  (when (memq this-command '(kill-buffer kill-current-buffer))
+    (setq metal-dashboard--avant-kill
+          (cons (selected-window)
+                (metal-dashboard--onglet-unique (selected-window))))))
+
+(defun metal-dashboard--apres-kill ()
+  "Afficher le tableau de bord si C-x k a fermé le dernier onglet."
+  (when (and metal-dashboard--avant-kill (zerop (minibuffer-depth)))
+    (let ((releve metal-dashboard--avant-kill))
+      (setq metal-dashboard--avant-kill nil)
+      (metal-dashboard--si-ferme (car releve) (cdr releve)))))
+
+(with-eval-after-load 'tab-line
+  (add-hook 'pre-command-hook #'metal-dashboard--relever-avant-kill)
+  (add-hook 'post-command-hook #'metal-dashboard--apres-kill))
 
 (setq inhibit-startup-buffer-menu t
       inhibit-startup-message t)
