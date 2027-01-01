@@ -444,105 +444,20 @@ Si aucun texte mis en forme n'est trouvé, ne sélectionne rien."
 (add-hook 'org-mode-hook (lambda () (local-set-key (kbd "M-s") 'souligne)))
 
 ;; ============================================================
-;;  6. EXTRACTION GRAS / ITALIQUE / SOULIGNÉ
+;;  6. ANALYSE DE TEXTE
 ;; ============================================================
+;;
+;; Concordance (expression rationnelle, gras, italique, souligné) et
+;; fréquences : voir metal-analyse.el.  Le bouton « Analyse » de la barre
+;; Org affiche la barre correspondante.
 
+(require 'metal-analyse nil t)
+(defvar metal-analyse-active)
+(declare-function metal-analyse-toolbar-format "metal-analyse")
 
-
-(defun extraire-gras ()
-  "Extraire les mots/expressions en gras (*...*) du buffer courant."
-  (interactive)
-  (let ((gras-words '())
-        (buffer-name "*GRAS*")
-        (texte (buffer-substring-no-properties (point-min) (point-max)))
-        (pos 0))
-    (while (string-match "\\*\\([^*\n]\\{1,300\\}\\)\\*" texte pos)
-      (let ((mot (string-trim (match-string 1 texte))))
-        (when (and (> (length mot) 0)
-                   (string-match-p "[[:alpha:]]" mot))
-          (push mot gras-words)))
-      (setq pos (match-end 0)))
-    (with-current-buffer (get-buffer-create buffer-name)
-      (erase-buffer)
-      (dolist (word (reverse gras-words))
-        (insert word "\n"))
-      (goto-char (point-min))
-      (tab-line-mode 1))
-    (switch-to-buffer-other-window buffer-name)
-    (message "Mots en gras extraits dans le buffer '%s'." buffer-name)))
-
-(defun extraire-italique ()
-  "Extraire les mots/expressions en italique (/.../) du buffer courant."
-  (interactive)
-  (let ((ital-words '())
-        (buffer-name "*ITALIQUES*")
-        (texte (buffer-substring-no-properties (point-min) (point-max)))
-        (pos 0))
-    (while (string-match "/\\([^/\n]\\{1,1200\\}\\)/" texte pos)
-      (let ((mot (string-trim (match-string 1 texte))))
-        (when (and (> (length mot) 0)
-                   (string-match-p "[[:alpha:]]" mot))
-          (push mot ital-words)))
-      (setq pos (match-end 0)))
-    (with-current-buffer (get-buffer-create buffer-name)
-      (erase-buffer)
-      (dolist (word (reverse ital-words))
-        (insert word "\n"))
-      (goto-char (point-min))
-      (tab-line-mode 1))
-    (switch-to-buffer-other-window buffer-name)
-    (message "Mots en italique extraits dans le buffer '%s'." buffer-name)))
-   
-
-(defun extraire-souligne ()
-  "Extraire les mots/expressions soulignés (_..._) du buffer courant."
-  (interactive)
-  (let ((soul-words '())
-        (buffer-name "*SOULIGNÉS*")
-        (texte (buffer-substring-no-properties (point-min) (point-max)))
-        (pos 0))
-    (while (string-match "_\\([^_\n]\\{1,300\\}\\)_" texte pos)
-      (let ((mot (string-trim (match-string 1 texte))))
-        (when (and (> (length mot) 0)
-                   (string-match-p "[[:alpha:]]" mot))
-          (push mot soul-words)))
-      (setq pos (match-end 0)))
-    (with-current-buffer (get-buffer-create buffer-name)
-      (erase-buffer)
-      (dolist (word (reverse soul-words))
-        (insert word "\n"))
-      (goto-char (point-min))
-      (tab-line-mode 1))
-    (switch-to-buffer-other-window buffer-name)
-    (message "Mots soulignés extraits dans le buffer '%s'." buffer-name)))
-
-
-(defun extraire-barre ()
-  "Extraire les mots/expressions barrés (+...+) du buffer courant."
-  (interactive)
-  (let ((barre-words '())
-        (buffer-name "*BARRÉS*")
-        (texte (buffer-substring-no-properties (point-min) (point-max)))
-        (pos 0))
-    (while (string-match "\\+\\([^+\n]\\{1,300\\}\\)\\+" texte pos)
-      (let ((mot (string-trim (match-string 1 texte))))
-        (when (and (> (length mot) 0)
-                   (string-match-p "[[:alpha:]]" mot))
-          (push mot barre-words)))
-      (setq pos (match-end 0)))
-    (with-current-buffer (get-buffer-create buffer-name)
-      (erase-buffer)
-      (dolist (word (reverse barre-words))
-        (insert word "\n"))
-      (goto-char (point-min))
-      (tab-line-mode 1))
-    (switch-to-buffer-other-window buffer-name)
-    (message "Mots barrés extraits dans le buffer '%s'." buffer-name)))
-
-;; Raccourcis extraction
-(add-hook 'org-mode-hook (lambda () (local-set-key (kbd "C-c g") 'extraire-gras)))
-(add-hook 'org-mode-hook (lambda () (local-set-key (kbd "C-c i") 'extraire-italique)))
-(add-hook 'org-mode-hook (lambda () (local-set-key (kbd "C-c s") 'extraire-souligne)))
+(add-hook 'org-mode-hook (lambda () (local-set-key (kbd "C-c g") 'metal-analyse-concordance-gras)))
+(add-hook 'org-mode-hook (lambda () (local-set-key (kbd "C-c i") 'metal-analyse-concordance-italique)))
+(add-hook 'org-mode-hook (lambda () (local-set-key (kbd "C-c s") 'metal-analyse-concordance-souligne)))
 
 ;; ============================================================
 ;;  7. CONVERSION LISTE → TABLE ORG
@@ -1260,22 +1175,6 @@ rangée. Utile pour une table produite par `metal-liste-a-table-sep'."
 
 (require 'metal-toolbar)
 
-(defun my-header-line-menu ()
-  "Affiche un menu déroulant pour extraire du contenu mis en forme."
-  (interactive)
-  (let ((choice (x-popup-menu
-                 t
-                 '("Choisir une option"
-                   ("Options"
-                    ("Extraire ce qui est en gras"      . extraire-gras)
-                    ("Extraire ce qui est en italique"  . extraire-italique)
-                    ("Extraire ce qui est souligné"     . extraire-souligne)
-                    ("Extraire ce qui est barré"        . extraire-barre))))))
-    (when choice
-      (if (fboundp choice)
-          (funcall choice)
-        (message "Fonction non définie : %s" choice)))))
-
 (defun aide-memoire-org ()
   "Ouvre l'aide-mémoire orgcard.pdf."
   (interactive)
@@ -1372,11 +1271,10 @@ bascule vers la barre du secrétaire (qui remplace alors les boutons Org)."
        (:sep)
        (:char "PDF" :color "#c0392b" :scale 0.9
               :tooltip "Produire le PDF" :command my/org-compile)
-       ;; Un mot plutôt qu'une loupe : le chevron ▾ (:menu t) signale
-       ;; que le bouton ouvre une liste de choix.
-       (:char "Extraire" :color "black" :scale 0.9 :menu t
-              :tooltip "Extraire (gras / italique / souligné / barré)"
-              :command my-header-line-menu)
+       ;; Remplace cette barre par celle de metal-analyse.el.
+       (:char "Analyse" :color "black" :scale 0.9
+              :tooltip "Analyse de texte : concordance, fréquences"
+              :command metal-analyse-basculer)
        ;; Bleu : lignes repliées ; gris : lignes d'un seul tenant.
        (:svg ,(metal-org--icone-retour-ligne
                (if (bound-and-true-p visual-line-mode) "#2980b9" "#8a8a8a"))
@@ -1402,7 +1300,9 @@ bascule vers la barre du secrétaire (qui remplace alors les boutons Org)."
   "Active la barre d'outils dans le tampon Org courant."
   (metal-toolbar-setup-header-line-style)
   (setq-local header-line-format
-              '(:eval (metal-org-toolbar-format))))
+              '(:eval (if (bound-and-true-p metal-analyse-active)
+                          (metal-analyse-toolbar-format)
+                        (metal-org-toolbar-format)))))
 
 ;; Activer la header-line dans org-mode
 (add-hook 'org-mode-hook #'metal-org-header-line)
